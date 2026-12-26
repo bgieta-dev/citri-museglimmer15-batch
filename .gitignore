@@ -1,3 +1,5 @@
 /build/
 /ext/citri/engine/museglimmer15/rx7900xtx/submodules.pin
 /*.gem
+/build-native.log
+/build-shaders.log
