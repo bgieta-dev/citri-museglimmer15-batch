@@ -10,6 +10,8 @@ class RunSessions
   def initialize(opts)
     @engine_dir = opts[:engine]
     @core_dir = opts[:core]
+    @model = opts[:model]
+    @draft = opts[:draft]
     @concurrency = opts[:concurrency]
     @context = opts[:context]
     @limit = opts[:limit]
@@ -20,15 +22,15 @@ class RunSessions
     @out = opts[:out]
   end
 
-  attr_reader :engine_dir, :core_dir, :concurrency, :context, :limit, :temperature, :seeds, :batch, :stagger, :out
+  attr_reader :engine_dir, :core_dir, :model, :draft, :concurrency, :context, :limit, :temperature, :seeds, :batch, :stagger, :out
 
   def run
-    $LOAD_PATH.unshift(File.join(core_dir, 'lib'))
+    $LOAD_PATH.unshift(File.join(core_dir, 'lib'), File.join(engine_dir, 'lib'))
     require 'citri/engine/museglimmer15/rx7900xtx'
     muse = Citri::Engine::MuseGlimmer15::RX7900XTX
     engine = new_engine(muse)
     begin
-      vocab = muse::Vocab.open(engine_dir)
+      vocab = muse::Vocab.open(model)
       prompts = PROMPT_FILES.map { |f| [f, muse::Vocab.tokens(vocab, File.binread(f).force_encoding('UTF-8'))] }
       filler = muse::Vocab.tokens(vocab, File.binread(FILLER).force_encoding('UTF-8'))
       cache = engine.prompt_cache
@@ -52,9 +54,7 @@ class RunSessions
   end
 
   def new_engine(muse)
-    kwargs = {model: engine_dir, parallel: 4, gpu_sessions: 4, context_size: 262_144, vision: false}
-    draft = File.join(File.dirname(engine_dir), "dflash-#{File.basename(engine_dir)}")
-    kwargs[:draft] = draft if File.file?(draft)
+    kwargs = {model: model, draft: draft, parallel: 4, gpu_sessions: 4, context_size: 262_144, vision: false}
     kwargs[:batch_decode] = true if batch
     muse.new(**kwargs)
   rescue ArgumentError => e
@@ -89,6 +89,8 @@ options = {limit: 512, temperature: 0.0, seeds: [1, 2], batch: false, stagger: 0
 OptionParser.new do |o|
   o.on('--engine DIR') { |v| options[:engine] = v }
   o.on('--core DIR') { |v| options[:core] = v }
+  o.on('--model FILE') { |v| options[:model] = v }
+  o.on('--draft FILE') { |v| options[:draft] = v }
   o.on('--concurrency N', Integer) { |v| options[:concurrency] = v }
   o.on('--context C', Integer) { |v| options[:context] = v }
   o.on('--limit N', Integer) { |v| options[:limit] = v }
@@ -98,7 +100,7 @@ OptionParser.new do |o|
   o.on('--stagger S', Float) { |v| options[:stagger] = v }
   o.on('--out FILE') { |v| options[:out] = v }
 end.parse!
-%w[engine core concurrency context out].each { |k| abort "missing --#{k}" unless options[k] }
+%w[engine core model draft concurrency context out].each { |k| abort "missing --#{k}" unless options[k.to_sym] }
 abort '--concurrency must be positive' unless options[:concurrency]&.positive?
 abort '--context must be positive' unless options[:context]&.positive?
 abort '--seeds must be nonempty' if options[:seeds].empty?

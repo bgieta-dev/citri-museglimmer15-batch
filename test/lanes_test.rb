@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
 
 class LanesAliasTest < Minitest::Test
@@ -36,5 +37,198 @@ class LanesAliasTest < Minitest::Test
       (0...count).each { |s| assert_equal graph.alias_base + s*words, graph.session_span.first + graph.session_shift(s) }
       assert_equal 0, graph.session_shift(nil)
     end
+  end
+end
+
+class LaneScheduleTest < Minitest::Test
+  ENGINE = Citri::Engine::MuseGlimmer15::RX7900XTX
+
+  def self.graphs
+    @graphs ||= begin
+      paths = LanesAliasTest.paths
+      if paths&.all? { |path| path && File.file?(path) }
+        target, draft = paths.map { |path| ENGINE::GGUF.new(path) }
+        taps = draft.metadata.fetch('dflash.target_layers')
+        [false, true].map do |lanes|
+          ENGINE::MuseVerifierGraph.body(target, 262_144, taps: taps, batch: ENGINE::MuseGlimmer::RING_SLACK, lanes: lanes)
+        end
+      end
+    end
+  end
+
+  def setup
+    skip 'no test models' unless self.class.graphs
+    @solo, @lanes = self.class.graphs
+  end
+
+  def kernels(graph) = graph.instance_variable_get(:@prompt_kernels).invert
+  def schedules(graph) = graph.instance_variable_get(:@verify)
+  def dispatches(graph, key) = schedules(graph).fetch(key).last
+
+  def attention(graph)
+    names = kernels(graph)
+    dispatches(graph, [4, 4]).select { |id,| names[id]&.first&.start_with?('muse_prompt_attention') }
+  end
+
+  def test_each_layer_runs_its_lanes_side_by_side
+    @lanes.each do |graph|
+      runs = attention(graph).each_slice(4).to_a
+      assert_equal graph.instance_variable_get(:@session_layers).size, runs.size
+      runs.each do |run|
+        params = run.map { |_, data,| data.unpack('L16') }
+        q, partial, pos, first, rope, seen = [0, 3, 4, 11, 14, 15].map { |i| params.map { |p| p[i] } }
+        [pos, first, rope, seen].each { |words| assert_equal [4, 4, 4], words.each_cons(2).map { |a, b| b-a } }
+        assert_equal 1, q.each_cons(2).map { |a, b| b-a }.uniq.size
+        stride = params[0].values_at(5, 7).reduce(:*) * 130
+        assert_equal [4*stride]*3, partial.each_cons(2).map { |a, b| b-a }
+        assert_equal [4]*4, params.map { |p| p[12] }
+      end
+    end
+  end
+
+  def test_only_lane_schedules_know_the_rows_of_a_lane
+    @lanes.each do |graph|
+      names = kernels(graph)
+      [[[4, 4], 4], [[2, 8], 8], [16, 0]].each do |key, rows|
+        ops = dispatches(graph, key).filter_map do |id,|
+          name, formats = names[id]
+          formats if name == 'decode_muse_prompt'
+        end
+        lane_ops = ops.select { |code, _| [13, 28, 29].include?(code-1) }
+        assert_equal [rows], lane_ops.map(&:last).uniq, "schedule #{key}"
+        assert_equal [0], (ops-lane_ops).map(&:last).uniq, "schedule #{key}"
+      end
+    end
+  end
+
+  def test_the_last_merge_has_a_barrier
+    @lanes.each do |graph|
+      names = kernels(graph)
+      merges = dispatches(graph, [4, 4]).select { |id,| names[id]&.last&.first == 14 }
+      merges.each_slice(4) { |run| assert_equal [true, true, true, nil], run.map { |op| op[4] } }
+    end
+  end
+
+  def test_lanes_leave_the_other_schedules_as_they_were
+    shape = lambda do |graph, list|
+      names = kernels(graph)
+      list.map { |id, _, groups, n, independent| [names[id]&.first, groups, n, independent] }
+    end
+    @solo.zip(@lanes) do |solo, lanes|
+      schedules(solo).each_key { |width| assert_equal shape.(solo, dispatches(solo, width)), shape.(lanes, dispatches(lanes, width)), "width #{width}" }
+      prefill = ->(graph) { shape.(graph, graph.instance_variable_get(:@prompt_dispatches)) }
+      assert_equal prefill.(solo), prefill.(lanes)
+      assert_operator ENGINE::Graph::KERNELS.size + lanes.instance_variable_get(:@variants).size + kernels(lanes).size, :<, 256
+    end
+  end
+end
+
+class LaneInputsTest < Minitest::Test
+  VERIFIER = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseVerifier
+  IDLE = VERIFIER::IDLE
+
+  def lane(*args) = VERIFIER::Lane.new(*args)
+
+  def test_a_full_and_a_branching_lane
+    ids, pos, rope, seen = VERIFIER.lane_inputs([lane(0, [1, 2, 3, 4], nil, 10), lane(1, [5, 6, 7, 8], [nil, 0, 0, 2], 20)], 2, 4)
+    assert_equal [1, 2, 3, 4, 5, 6, 7, 8], ids
+    assert_equal [10, 11, 12, 13, 20, 21, 22, 23], pos
+    assert_equal [10, 11, 12, 13, 20, 21, 21, 22], rope
+    assert_equal [1, 3, 7, 15, 1, 3, 5, 13], seen
+  end
+
+  def test_a_short_lane_repeats_its_last_row_and_missing_lanes_are_idle
+    ids, pos, rope, seen = VERIFIER.lane_inputs([lane(2, [9, 8], nil, 5)], 2, 4)
+    assert_equal [9, 8, 8, 8, 0, 0, 0, 0], ids
+    assert_equal [5, 6, 6, 6, IDLE, IDLE, IDLE, IDLE], pos
+    assert_equal [5, 6, 6, 6, 0, 0, 0, 0], rope
+    assert_equal [1, 3, 3, 3, 0, 0, 0, 0], seen
+  end
+
+  def test_a_lane_may_start_where_another_ends
+    _, pos, = VERIFIER.lane_inputs([lane(0, [1, 2], nil, 0), lane(1, [3, 4], nil, 1)], 2, 2)
+    assert_equal [0, 1, 1, 2], pos
+  end
+
+  def test_too_many_lanes_or_rows_raise
+    assert_raises(ArgumentError) { VERIFIER.lane_inputs([lane(0, [1]*5, nil, 0)], 4, 4) }
+    assert_raises(ArgumentError) { VERIFIER.lane_inputs([lane(0, [1], nil, 0)]*5, 4, 4) }
+  end
+
+  def test_advance_moves_the_slot_in_use_and_one_away
+    slots = Struct.new(:current).new(0)
+    verifier = VERIFIER.allocate
+    { :@slots => slots, :@tokens => [1], :@position => 1, :@away => {1=>[[2], 1]} }.each do |name, value|
+      verifier.instance_variable_set(name, value)
+    end
+    verifier.send(:advance, 0, [3, 4])
+    verifier.send(:advance, 1, [5])
+    assert_equal [[1, 3, 4], 3], [verifier.tokens(slot: 0), verifier.position(slot: 0)]
+    assert_equal [[2, 5], 2], [verifier.tokens(slot: 1), verifier.position(slot: 1)]
+  end
+end
+
+class DraftSlotTest < Minitest::Test
+  ENGINE = Citri::Engine::MuseGlimmer15::RX7900XTX
+
+  class Graph
+    def gather = 0
+    def inject_position = 16
+    def position = 32
+    def shift = 48
+    def output = 64
+    def lattice_bytes = 4
+    def state_ranges = []
+    def session_shift(slot) = slot ? 100+slot : 0
+  end
+
+  class Arena
+    attr_reader :words
+
+    def initialize = @words = []
+    def []=(offset, _size, data)
+      @words[offset/4, data.bytesize/4] = data.unpack('L<*')
+    end
+  end
+
+  def setup
+    @arena = Arena.new
+    slots = Struct.new(:current) do
+      def join(_member); end
+      def use(_slot); end
+    end.new(0)
+    @draft = ENGINE::MuseDraft.new(Graph.new, nil, @arena, nil, slots)
+    @shifts = []
+  end
+
+  def running
+    run = lambda do |*|
+      @shifts << [@arena.words[48], @arena.words[16]]
+      0
+    end
+    ENGINE::Compute.stub(:run_chain, run) { ENGINE::Compute.stub(:write_state, nil) { yield } }
+  end
+
+  def test_deferred_rows_wait_for_their_own_slot
+    running do
+      @draft.inject(10, 0, 1, defer: true, slot: 0)
+      @draft.inject(20, 4, 1, defer: true, slot: 1)
+      assert_empty @shifts
+      @draft.flush_injection(slot: 0)
+      @draft.flush_all
+      @draft.flush_all
+    end
+    assert_equal [[100, 10], [101, 20]], @shifts
+  end
+
+  def test_rewinding_one_slot_keeps_the_others_rows
+    running do
+      @draft.inject(10, 0, 1, defer: true, slot: 0)
+      @draft.inject(20, 4, 1, defer: true, slot: 1)
+      @draft.rewind(nil, slot: 0)
+      @shifts.clear
+      @draft.flush_all
+    end
+    assert_equal [[101, 20]], @shifts
   end
 end

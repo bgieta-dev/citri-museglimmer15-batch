@@ -127,7 +127,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         next unless op[0] == generic
         start = op[1].unpack1('L')
         code = @shared_opcodes&.[](start) || @prompt_params.unpack1('L', offset: (start - @prompt_base/16)*64)
-        op[0] = prompt_kernel('decode_muse_prompt', [code + 1, 0])
+        op[0] = prompt_kernel('decode_muse_prompt', [code + 1, LANE_OPS.include?(code) ? lane_rows : 0])
       end
     end
 
@@ -206,10 +206,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                     28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
-    # Attention advances q, the partials and the position.
+    # Attention advances q, the partials and the position; cache writes also
+    # the word that shifts each row to its session.
     def prompt_fields(kernel, args)
       return [0,3,4] if kernel == 1
+      return super + [15] if kernel.zero? && [28, 29].include?(args[0]) && args[15].nonzero?
       super
+    end
+
+    # The word that gives each row its session's shift (see session_shift),
+    # and the rows of a lane; 0 where a schedule serves one session's window.
+    def shift_rows = 0
+    def lane_rows = 0
+    def attention_formats = [0, 0]
+    def attention_first(first) = first
+    # Merge and cache-write ops, whose pipelines know the rows of a lane.
+    LANE_OPS = [13, 28, 29].freeze
+
+    def record_cache(groups, *args)
+      record(0, groups, *args, *[0]*(15-args.size), shift_rows)
     end
 
     # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
@@ -558,7 +573,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         # The drafter's 4-wave kernels keep #2's measured scope (8 waves).
         # Prompt batches over a full cache use one kernel with every driver.
         short = @batch <= 16 || (MuseGlimmer.register_queries? && prompt_attention_waves == 8 && !ring.zero?)
-        kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, [0, 0])
+        kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, attention_formats)
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
         if @batch <= 16 || written_splits?(args)
@@ -569,7 +584,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
-          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *branch_words]
+          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, attention_first(first), @batch, noncausal? ? 1 : 0, *branch_words]
           # Up to eight tokens, a short kernel's wave covers two query heads.
           head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
@@ -763,7 +778,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if ring.zero?
         cache = reserve_session(@capacity * blocks * 5)
         @kv_layout << [cache, blocks * 5, 1]
-        record(0, (blocks + 1) / 2, 29, vec, cache, @position, blocks)
+        record_cache((blocks + 1) / 2, 29, vec, cache, @position, blocks)
       else
         cache = ring_cache(vec, blocks*32, ring, @position, value)
       end
@@ -827,7 +842,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # loads as tiles.
     def ring_cache(vec, values, ring, position, value, cache = nil)
       cache ||= session_state(ring_words(values, ring))
-      record(0, (values + 63) / 64, 28, vec, cache, position, values, ring, value ? 1 : 0)
+      record_cache((values + 63) / 64, 28, vec, cache, position, values, ring, value ? 1 : 0)
       cache
     end
 

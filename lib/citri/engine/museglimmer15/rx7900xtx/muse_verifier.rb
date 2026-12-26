@@ -11,6 +11,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # positions past the window for that.
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
+    # Sixteen rows as lanes of sessions: [lanes, rows of each] => mode.
+    LANE_MODES = {[4, 4]=>6, [2, 8]=>7}.freeze
+    LANE_MOVE_MODES = {[4, 4]=>8, [2, 8]=>9}.freeze
     # Moves the accepted rows of a verification that branched (muse_move_rows).
     MOVE_MODE = 5
     attr_reader :tap
@@ -21,28 +24,30 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # with one scale per super-block); other formats take the generic tiles.
     def wide? = !@tiled
 
-    def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false)
-      body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
-        [head(model, capacity, candidates: candidates)]
+    def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false, lanes: false)
+      body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries, lanes: lanes) +
+        [head(model, capacity, candidates: candidates, lanes: lanes)]
     end
 
     # The layer groups.
-    def self.body(model, capacity, taps:, batch:, split_temporaries: false)
+    def self.body(model, capacity, taps:, batch:, split_temporaries: false, lanes: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
       (0...count).step(LAYERS_PER_GROUP).map do |first|
         new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps,
-            split_temporaries: split_temporaries)
+            split_temporaries: split_temporaries, lanes: lanes)
       end
     end
 
     # The output head: the likeliest candidates after the penalties, of which
     # each request takes its top-k.
-    def self.head(model, capacity, candidates: Sampling::CANDIDATES)
-      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates)
+    def self.head(model, capacity, candidates: Sampling::CANDIDATES, lanes: false)
+      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates, lanes: lanes)
     end
 
-    def initialize(model, layers, capacity, taps: [], **kwargs)
+    def initialize(model, layers, capacity, taps: [], lanes: false, **kwargs)
+      raise ArgumentError, 'lanes need fixed ops: unset CITRI_MUSE_FIXED_OPS' if lanes && ENV['CITRI_MUSE_FIXED_OPS'] == '0'
       @tap_layers = taps
+      @lanes = lanes
       super(model, layers, capacity, **kwargs)
     end
 
@@ -86,12 +91,42 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Attention is recorded first: it starts at once, and the gate's
     # workgroups fill the GPU around it.
     def schedule_prompt_attention(groups, args, heads, merge)
+      return schedule_lane_attention(args, heads, merge) if @lane_rows
       return super unless @gates_beside_attention.key?(args.object_id)
       gate = @prompt_dispatches.pop
       at = @prompt_dispatches.size
       super
       @prompt_dispatches[at][4] = true
       @prompt_dispatches.insert(at+1, gate)
+    end
+
+    # Each lane's attention over its session's caches, side by side, with the
+    # gate beside them.
+    def schedule_lane_attention(args, heads, merge)
+      gate = @prompt_dispatches.pop if @gates_beside_attention.key?(args.object_id)
+      q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
+      tiles, stride, total = prompt_tiles(args), prompt_partial_stride(args), kvheads*repeat
+      partial = @prompt_partials.fetch([stride, prompt_partial_slots(stride)])
+      kernel = prompt_kernel("#{ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel}_short", [1, 0])
+      groups = [tiles, total/prompt_attention_waves/2]
+      lanes = (0...@batch).step(@lane_rows).to_a
+      lanes.each do |row|
+        params = [q+row*@strides.fetch(q), k, v, partial+row*stride, pos+row, total, kvheads, tiles, 0, ring, window,
+                  shift_rows+row, @lane_rows, 0, rope_position+row, seen_rows+row]
+        @prompt_dispatches << [kernel, params.pack('L16'), groups, 1, true]
+      end
+      gate ? @prompt_dispatches << gate : @prompt_dispatches.last[4] = nil
+      lanes.each do |row|
+        at = partial+row*stride
+        @strides[at] ||= stride
+        @partial_slots[at] ||= @lane_rows
+        collect = merge.dup
+        collect[1], collect[6], collect[7] = at, tiles, 1
+        collect[11], collect[12], collect[13] = 1, pos+row+@lane_rows-1, ring
+        prompt_op(0, heads, collect, row, @lane_rows)
+        @prompt_dispatches.last[4] = true
+      end
+      @prompt_dispatches.last[4] = nil
     end
 
     def layer_input(h, layer)
@@ -110,12 +145,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def seen_rows = @seen ||= alloc(1)
     def branch_words = @batch <= 16 ? [rope_position, seen_rows] : []
     def moves = @moves ||= alloc(4)
-    def extra_inputs = super + [[@rope, 1], [@seen, 1], [@moves, 4]].select(&:first)
+    def shift_rows = @shift ||= alloc(1)
+    def lane_rows = @lane_rows || 0
+    def extra_inputs = super + [[@rope, 1], [@seen, 1], [@moves, 4], [@shift, 1]].select(&:first)
     public def branch_inputs = [@rope, @seen, @moves]
+    public def lane_input = @shift
 
     def attention(x)
       seen_rows
       moves
+      shift_rows
       super
     end
 
@@ -126,12 +165,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def record_moves(ctx)
-      Compute.check(Compute.begin_extra(ctx, MOVE_MODE-2))
-      Compute.inputs(ctx, [[@moves*4, 4*16*4]])
+      record_move_mode(ctx, MOVE_MODE, [], 1, [])
+      return unless @lanes
+      LANE_MOVE_MODES.each do |(lanes, width), mode|
+        record_move_mode(ctx, mode, [width, @shift], lanes, [[@shift*4, 16*4]])
+      end
+    end
+
+    def record_move_mode(ctx, mode, lane_params, lanes, lane_inputs)
+      Compute.check(Compute.begin_extra(ctx, mode-2))
+      Compute.inputs(ctx, [[@moves*4, 4*16*4], *lane_inputs])
       rows = @row_caches + (@tap ? [[@tap, meta('embedding_length'), 0, 0]] : [])
       rows.each_with_index do |(at, size, ring, kind), i|
-        params = [@moves, at, size, ring, kind].pack('L*').ljust(64, "\0")
-        record_grid(ctx, @move_kernel, params, (size+63)/64, 1, i < rows.size-1)
+        params = [@moves, at, size, ring, kind, *lane_params].pack('L*').ljust(64, "\0")
+        record_grid(ctx, @move_kernel, params, (size+63)/64, lanes, i < rows.size-1)
       end
       Compute.check(Compute.finish(ctx))
     end
@@ -139,7 +186,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def relocate_extra_inputs(resolve)
       super
       @tap = resolve.call(@tap) if @tap
-      @rope, @seen, @moves = [@rope, @seen, @moves].map { |words| words && resolve.call(words) }
+      @rope, @seen, @moves, @shift = [@rope, @seen, @moves, @shift].map { |words| words && resolve.call(words) }
     end
 
     # The prefill schedule's own workspace and parameters (words first...last),
@@ -158,6 +205,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         super
         @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
       end
+      (@lanes ? LANE_MODES.keys : []).each do |layout|
+        @batch, @lane_rows = 16, layout.last
+        super
+        @verify[layout] = [@prompt_base, @prompt_params, @prompt_dispatches]
+      end
+      @lane_rows = nil
       @batch = widest
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
@@ -200,8 +253,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def record_extra_schedules(ctx, previous, readback)
       super
-      @verify.each do |width, (_, _, dispatches)|
-        Compute.check(Compute.begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
+      @verify.each do |key, (_, _, dispatches)|
+        width, mode = key.is_a?(Array) ? [16, LANE_MODES.fetch(key)] : [key, WIDTH_MODES.fetch(key)]
+        Compute.check(Compute.begin_extra(ctx, mode-2))
         record_prompt_rows(ctx, previous, width, dispatches)
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
@@ -218,6 +272,32 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # state snapshots.
   class MuseVerifier
     attr_reader :device, :batch
+
+    # A session's rows in a batched verification. parents: as verify's; nil
+    # for a run that does not branch. position: of the first row.
+    Lane = Struct.new(:slot, :ids, :parents, :position)
+    IDLE = 0xffffffff
+
+    # The ids and the position, text position and visibility words of a run
+    # of count lanes of rows rows each; lanes that are missing are idle.
+    def self.lane_inputs(lanes, count, rows)
+      raise ArgumentError, 'too many lanes or rows' if lanes.size > count || lanes.any? { |l| !l.ids.size.between?(1, rows) }
+      filled = lanes.map do |l|
+        parents = l.parents || [nil, *0...l.ids.size-1]
+        unless parents.size == l.ids.size && parents.first.nil? && parents.each_with_index.all? { |up, i| i.zero? || up&.between?(0, i-1) }
+          raise ArgumentError, 'a parent precedes its row'
+        end
+        pad = ->(list) { list + [list.last]*(rows-list.size) }
+        depths, seen = [], []
+        parents.each_with_index do |up, i|
+          depths << (up ? depths[up]+1 : 0)
+          seen << (1 << i | (up ? seen[up] : 0))
+        end
+        [pad.(l.ids), pad.((l.position...l.position+l.ids.size).to_a), pad.(depths.map { |d| l.position+d }), pad.(seen)]
+      end
+      filled += [[[0]*rows, [IDLE]*rows, [0]*rows, [0]*rows]]*(count-lanes.size)
+      filled.transpose.map(&:flatten)
+    end
 
     # The encoder whose image tokens (negative IDs, see Images) prompts may
     # contain, and the token that stands for them in the penalty history.
@@ -404,6 +484,58 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows
     end
 
+    # Verifies the lanes' rows in one run of layout [lanes, rows], each over
+    # its session's caches. Returns per lane its rows as verify does; no
+    # position moves until commit_lanes.
+    def verify_lanes(lanes, layout)
+      count, width = layout
+      mode = MuseVerifierGraph::LANE_MODES.fetch(layout)
+      ids, positions, text_positions, seen = self.class.lane_inputs(lanes, count, width)
+      raise RangeError, 'prompt exceeds context' if lanes.any? { |l| l.position+l.ids.size > @capacity }
+      graph, _, arena = @active.first
+      @rows.gather(ids) { |bytes| arena.pointer(graph.input*4, bytes) }
+      positions, text_positions, seen = [positions, text_positions, seen].map { |words| words.pack('L<*') }
+      @active.each do |g, _, a|
+        a[g.position*4, positions.bytesize] = positions
+        rope, seen_at = g.branch_inputs
+        next unless rope
+        a[rope*4, text_positions.bytesize] = text_positions
+        a[seen_at*4, seen.bytesize] = seen
+      end
+      write_lane_shifts(lanes, count, width)
+      head, _, head_arena = @active.last
+      head.write_penalties(head_arena, nil, nil, ids)
+      Compute.check(Compute.run_chain(@chain, @active.size, mode, true))
+      bytes = @candidates*8
+      lanes.each_with_index.map do |l, lane|
+        l.ids.size.times.map { |row| head_arena[head.output*4+(lane*width+row)*bytes, bytes] }
+      end
+    end
+
+    # Keeps of each lane's last verify_lanes rows those of kept[i], which
+    # start with the lane's first and follow a branch, as commit does.
+    def commit_lanes(lanes, kept, layout)
+      count, width = layout
+      mode = MuseVerifierGraph::LANE_MOVE_MODES.fetch(layout)
+      unless kept.size == lanes.size && lanes.zip(kept).all? { |l, rows|
+               rows.first == 0 && rows.last < l.ids.size && rows.each_cons(2).all? { |a, b| a < b }
+             }
+        raise RangeError, 'invalid accepted rows'
+      end
+      moves = kept.map { |rows| rows.each_with_index.reject { |from, to| from == to } }
+      unless moves.all?(&:empty?)
+        words = (0...count).flat_map do |lane|
+          list = moves[lane] || []
+          block = [list.size, lanes[lane]&.position || 0, *list.flatten]
+          block.fill(0, block.size...4*width)
+        end.pack('L<*')
+        @active[0...-1].each { |g, _, arena| arena[g.branch_inputs.last*4, words.bytesize] = words }
+        write_lane_shifts(lanes, count, width)
+        Compute.check(Compute.run_chain(@chain, @active.size-1, mode, true))
+      end
+      lanes.zip(kept) { |l, rows| advance(l.slot, l.ids.values_at(*rows)) }
+    end
+
     # Keeps the last verification's first count rows, or the rows of an array,
     # which starts with the anchor's and follows a branch. Those rows' K/V and
     # features then lie as a run of theirs alone would have left them.
@@ -425,6 +557,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
+
+    def write_lane_shifts(lanes, count, width)
+      @active.each do |g, _, arena|
+        next unless (at = g.lane_input)
+        words = (0...count).flat_map { |i| [i < lanes.size ? g.session_shift(lanes[i].slot) : 0]*width }.pack('L<*')
+        arena[at*4, words.bytesize] = words
+      end
+    end
+
+    def advance(slot, ids)
+      if in_use?(slot)
+        @tokens&.concat(ids)
+        @position += ids.size
+      else
+        state = (@away[slot] ||= [[], 0])
+        state[0]&.concat(ids)
+        state[1] += ids.size
+      end
+    end
 
     def move_rows(position, moves)
       words = [moves.size, position, *moves.flatten].pack('L<*')

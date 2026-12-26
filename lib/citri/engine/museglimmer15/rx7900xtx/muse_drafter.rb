@@ -25,7 +25,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # scores the other eight, for a verification of sixteen rows.
     PROPOSALS = 7
     REST = BLOCK-1-PROPOSALS
-    attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources
+    attr_reader :gather, :inject_position, :anchor, :shift, :taps, :mask, :sources
 
     # sources: the word offsets of the five target taps (in tap order) in
     # the arenas bound at bindings 1 to 5.
@@ -116,13 +116,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def meta(key) = @model.metadata.fetch("dflash.#{key}")
-    def extra_inputs = [[@gather, 1], [@inject_position, 1], [@anchor, 1]]
+    def extra_inputs = [[@gather, 1], [@inject_position, 1], [@anchor, 1], [@shift, 1]]
+
+    # Attention and the rings are always reached through a shift word per
+    # row (0 without session views), so any session's slot can be drafted.
+    def shift_rows = @shift ||= alloc(1)
+    def lane_rows = BLOCK
+    def attention_formats = [1, 0]
+    def attention_first(first) = shift_rows + first
 
     # Each run copies the anchor's embedding (the mask rows after it are
     # uploaded once), the positions, the gathered rows and the anchor.
     def record_prompt_rows(ctx, previous, width, dispatches)
       raise 'the drafter has no previous group' if previous
-      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, 8], [@inject_position*4, width*4], [@anchor*4, 4]])
+      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, 8], [@inject_position*4, width*4], [@anchor*4, 4], [@shift*4, width*4]])
       record_grids(ctx, dispatches)
     end
 

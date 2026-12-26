@@ -313,6 +313,8 @@ void main() {
     }
     [[unroll]] for(uint n=0;n<2;n++) {
         uint head=gl_WorkGroupID.z*WAVES+first_head+n, dst=row+(head*p.splits+split)*(DIM+2);
+        // Columns past a lane's rows would write the next lane's partials.
+        if(LANED!=0 && column>=p.batch) continue;
         if(!scores) {
             [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++) values[dst+16*d+2*i+half_row]=held[8*n+d][i]+poison;
         } else if(half_row==0) {
@@ -480,6 +482,8 @@ void main() {
     uint stride=p.heads*p.splits*(DIM+2);
     uint dst=p.partial+(token0+column_token-FIRST)*stride+(head*p.splits+split)*(DIM+2);
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    // Columns past a lane's rows would write the next lane's partials.
+    if(LANED!=0 && column_token>=p.batch) return;
     [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++)
         values[dst+16*d+2*i+half_row]=acc[d][i]+poison;
     if(half_row==0) {

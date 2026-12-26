@@ -38,7 +38,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # [ranges, nil] for the prompt cache.
     def snapshot(slot: nil)
       @slots&.use(slot) if slot
-      flush_injection
+      flush_injection(slot: slot || current_slot)
       Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
       [Compute.read_state(@arena, @graph.state_ranges), nil]
     end
@@ -47,42 +47,46 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # context until rows are injected again.
     def rewind(snapshot, slot: nil)
       @slots&.use(slot) if slot
-      @pending = nil
+      @pending.delete(slot || current_slot)
       Compute.write_state(@arena, @graph.state_ranges, snapshot&.first)
       Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
     end
 
-    # Injects a deferred set now, while the target's last run still holds
-    # its rows.
-    def flush_injection
-      pending, @pending = @pending, nil
-      forecast(pending, pending[0], 0, MuseDrafter::INJECT_MODE) if pending
+    # Injects a session's deferred set now, while the target's last run still
+    # holds its rows.
+    def flush_injection(slot: current_slot)
+      pending = @pending.delete(slot)
+      forecast(pending, pending[0], 0, MuseDrafter::INJECT_MODE, slot: slot) if pending
     end
 
+    def flush_all = @pending.keys.each { |slot| flush_injection(slot: slot) }
+
     # The rows to inject are in memory that all sessions use.
-    def leave_slot(_slot) = flush_injection
+    def leave_slot(slot) = flush_injection(slot: slot)
     def enter_slot(_slot); end
+
+    def current_slot = @slots&.current
 
     def initialize(graph, ctx, arena, embedding, slots = nil)
       (@slots = slots)&.join(self)
       @graph, @ctx, @arena, @embedding = graph, ctx, arena, embedding
       @seconds = Hash.new(0.0)
-      @pending = nil
+      @pending = {}
     end
 
     # Rows first...first+count of the target's last run hold the features of
     # positions position... .
-    def inject(position, first, count, defer: false)
+    def inject(position, first, count, defer: false, slot: current_slot)
       @seconds ||= Hash.new(0.0)
       # A deferred set that no forecast took (past the context's end) is
       # stale once the target has run again.
-      @pending = nil
+      @pending.delete(slot)
       (0...count).step(MuseDrafter::BLOCK) do |i|
         n = [count-i, MuseDrafter::BLOCK].min
         if defer && n == count
-          @pending = [position, first, n]
+          @pending[slot] = [position, first, n]
         else
-          forecast([position+i, first+i, n], position+i, 0, MuseDrafter::INJECT_MODE)
+          forecast([position+i, first+i, n], position+i, 0, MuseDrafter::INJECT_MODE, slot: slot)
         end
       end
     end
@@ -92,10 +96,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # proposal row.
     attr_reader :seconds
 
-    def lattice(pos, anchor)
+    def lattice(pos, anchor, slot: current_slot)
       @seconds ||= Hash.new(0.0)
-      forecast(@pending, pos, anchor)
-      @pending = nil
+      forecast(@pending[slot], pos, anchor, slot: slot)
+      @pending.delete(slot)
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       result = @arena[@graph.output*4, @graph.lattice_bytes]
       @seconds[:read] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
@@ -116,12 +120,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     private
 
-    def forecast(rows, pos, anchor, mode = 1)
+    def forecast(rows, pos, anchor, mode = 1, slot:)
       position, first, count = rows || [pos+MuseDrafter::BLOCK-1, 0, 0]
       # Without rows, row 0 writes into a block slot the forecast overwrites.
       # Rows past the count repeat the last position, which writes no K/V.
       injected = (position...position+[count, 1].max).to_a
       injected += [injected.last]*(MuseDrafter::BLOCK-injected.size)
+      @arena[@graph.shift*4, 4*MuseDrafter::BLOCK] = [@graph.session_shift(slot)].pack('L<')*MuseDrafter::BLOCK
       @arena[@graph.gather*4, 8] = [count, first].pack('L<2')
       @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
       @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
