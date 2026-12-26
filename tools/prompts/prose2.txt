@@ -1,0 +1,61 @@
+Explain the measurement report below to a curious reader who has never written GPU code. Write several connected paragraphs in plain English, keep the important numbers and say why they matter.
+
+# Citri with Muse Glimmer 1.5 on the RX 7900 XTX
+
+These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`), with Mesa 25.2.8 (RADV, Ubuntu 24.04's package), glslc from shaderc 2023.8 and Linux 6.11 (see "Mesa versions" below for newer Mesa). The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
+
+## Build and use
+
+Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned llama.cpp checkout merges upstream for the `muse-glimmer-1.5` projector type, while keeping its memory-mapped projector weights. The `citri` command comes from the core repository, checked out next to this one (see the README).
+
+```sh
+../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf < prompt.txt
+../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX --listen 127.0.0.1:8080 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+```
+
+`bin/citri-bench` times one completion through the engine that the server runs. It uses the installed `citri` gem, or a checkout of the core with `RUBYLIB=../citri/lib`.
+
+- Plain text on stdin becomes one user turn in the chat template's format. `--reasoning low|medium|high|xhigh` sets the reasoning strength (8, 32, 256 or 512; default xhigh). Temperature, top-p and top-k default to the GGUF's (1.0, 0.95 and 64).
+- `--draft` decodes with DFlash2, greedy or sampled: a round verifies a tree of the seven likeliest tokens, or of fifteen when they are worth the extra time (see "The likeliest tree").
+- The server renders chats as the GGUF chat template does (checked byte for byte against jinja2 on the template): the system message with the reasoning strength, tool definitions and recipients. Messages the model sends to `self` become `reasoning_content`, those to `commentary` and `user` become `content`, and messages to a tool are parsed as `<atem:function_calls>` into `tool_calls`. A request sets `reasoning_effort`, also through `chat_template_kwargs`; `enable_thinking` is ignored, as the template ignores it.
+- Sessions stay in the prompt cache as on main. A checkpoint holds the sliding-window rings of the target and the drafter's K/V rings; full-attention K/V stay on the GPU by position.
+- With `--mmproj`, an image part becomes its embeddings between `<|image_start|>` and `<|image_end|>`, as llama.cpp's mtmd places Muse Glimmer images, at consecutive positions.
+- The Qwen4 adapters (`--langfix`, `--looped`) are not part of this engine. Adaptive DFlash2 verification (`--dflash2-adaptive`) is not offered: verification costs nearly the same at every width (21.7 ms for one row, 24.0 ms for eight at 2,000 positions), and on the six prompts below it moved the average from 136.2 to 137.7 tokens/s while changing every output.
+
+## Strata's frozen prompts
+
+The README's figures: each fresh process read one of Strata's frozen 65,024-token trial-zero prompts (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) once, as one user turn at reasoning strength 8, the lowest Muse Glimmer has, in the default 262,144-token window. It then generated 256 tokens from there at temperature 1 (with the GGUF's top-p 0.95 and top-k 64) for each of several seeds: 20 with DFlash2 and 3 without. Prefill is the prompt evaluation; decode excludes the first token, and is the mean of the runs' rates with their standard deviation. Every run found the prompt's three secret codes.
+
+| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| English | 1,371 | 51.01 ± 0.01 | 1,364 | 152.2 ± 11.8 | 3.86 |
+| Python | 1,359 | 50.98 ± 0.06 | 1,359 | 175.5 ± 13.9 | 4.53 |
+
+DFlash2's rate depends on how predictable the text is: when the Python mean was 148.6, single runs ranged from about 125 to 176 tokens/s. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
+
+Earlier versions of this table gave one greedy run each, 142.65 on Python for release 0.3.4. That release measures 118.7 ± 9.9 here, so this table's 175.5 is a gain of 48%. The steps, on Python and English: 129.3 and 108.5 with long rounds (`4520f90`), 133.8 and 109.4 with the attention of `3024677`, 142.2 and 116.2 with weights stored in 132-word tiles (the same rounds as `3024677`), 144.8 and 124.6 with the row strips of `89e5766`, which replaced those tiles, 148.6 and 127.6 with the three changes of "Waits in verification" below, 158.1 and 135.5 with those of "Waits in the drafter, the CPU and full attention" (the same rounds as the strips, 3 and then 8% shorter; release 0.3.6), and 175.5 and 152.2 mostly with "Branches" and "The likeliest tree", whose rounds emit more tokens. The strips round differently, so their runs drew other texts: a round takes 28.3 and 27.6 ms, from 29.8 and 29.3 (5 and 6% less), and the rest of the difference is the texts'. Prefill varies by about 3% between sessions; of these changes only `79d6416` altered it, from 1,307 to 1,341 tokens/s in alternating runs. Over ten variations of the prompt's last words, 0.3.4 decoded greedily at 128.0 ± 9.4 (118 to 142, the unchanged prompt being the fastest) and at 121.0 ± 10.7 at temperature 1.
+
+`bin/citri-bench` runs the server's engine with one checkpoint, at the prompt's end; the server saves others for later turns, and its prefill reads 2 to 3% lower.
+
+The prompts are in `benchmarks/strata/`, under Strata's MIT license. `bin/citri-bench` formats them with a fixed date in the system message, so they are the same every day. To reproduce:
+
+```sh
+for prompt in english python; do
+    bin/citri-bench ordinary --prompt $prompt --label $prompt-ordinary
+    bin/citri-bench dflash --prompt $prompt --label $prompt-dflash
+done
+```
+
+`--temperature 0` runs once, greedily, for comparing outputs (`--expect`).
+
+## The server
+
+At `b0b6620` (for memory use since, see "Waits in verification"), with the drafter, the projector and the default 262,144-token context, the server used 20.4 GiB of VRAM after startup and 22.1 GiB after its first image, when it allocates the image encoder. A short chat ("What is 17*23?") decoded at 200 tokens/s and an image question at 142, after a 473-token prefill in 425 ms. A question about a 93,008-token document (this file's predecessor, twice) prefilled at 1,152 tokens/s and decoded at 118: its answer took 154 tokens, with 116 of 219 drafted tokens accepted, where at `7253c99` it took 85 tokens at 148 tokens/s, so DFlash2's rate here follows the output. The follow-up turn reused 93,163 cached tokens, processed the new turn in 177 ms and decoded at 130 (138 at `7253c99`). At `7253c99`, a raw completion matched the CLI's greedy output byte for byte from a fresh session, from the cache, and after another session had parked it, with RAM and with file checkpoints; without the drafter it matched the CLI's plain decode.
+
+## Muse Glimmer 1.5 DFlash2 on the RX 7900 XTX
+
+Branch `muse-glimmer` at `f9c56c6`, Meta's drafter, greedy, 200 output tokens, an 8,192-token context. Rates are emitted tokens/s.
+
+The six prompts are three short questions, each in Muse Glimmer's chat format at reasoning strength 8 (low) and 256 (high), 188 to 260 tokens: math, "A train leaves city A at 9:00 t

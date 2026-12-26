@@ -1,0 +1,186 @@
+You are a coding agent. The session files of the server should carry a format version so that an old file is rejected with a clear message and not misread. Implement it in the code below, update the callers, and add tests.
+
+--- lib/citri/session_file.rb ---
+require 'json'
+require 'base64'
+
+module Citri
+  # A saved session (PromptCache#save_session): the K/V from offset 0, as the
+  # target's transfer_kv writes a file, then each snapshot part of the live
+  # state and of every checkpoint, then a JSON manifest, then FOOTER bytes
+  # (MAGIC, the version, and the manifest's offset and length). The manifest
+  # holds the engine's fingerprint, the tokens, and each
+  # snapshot's part sizes and metadata. Metadata is the engines' own small
+  # values, kept in tagged JSON so that reading a file runs no code.
+  module SessionFile
+    MAGIC = 'CITRISES'.b
+    VERSION = 1
+    FOOTER = 28
+
+    module_function
+
+    def write(path, fingerprint:, tokens:, kv:, live:, checkpoints:)
+      temporary = "#{path}.#{Random.rand(1 << 64).to_s(16)}.tmp"
+      File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |io|
+        kv.call(io)
+        at = io.size
+        save = lambda do |snapshots|
+          snapshots.map do |parts, meta|
+            parts.each do |data|
+              raise IOError, 'short session write' unless io.pwrite(data, at) == data.bytesize
+              at += data.bytesize
+            end
+            {'sizes' => parts.map(&:bytesize), 'meta' => encode(meta)}
+          end
+        end
+        manifest = {'version' => VERSION, 'fingerprint' => fingerprint, 'tokens' => tokens,
+                    'kv_bytes' => at, 'live' => save.call(live),
+                    'checkpoints' => checkpoints.map { |position, snapshots| [position, save.call(snapshots)] }}
+        json = JSON.generate(manifest)
+        io.pwrite(json, at)
+        io.pwrite(MAGIC + [VERSION, at, json.bytesize].pack('L<Q<Q<'), at + json.bytesize)
+        io.flush
+        io.fsync
+      end
+      File.rename(temporary, path)
+      File.size(path)
+    ensure
+      File.unlink(temporary) if temporary && File.exist?(temporary)
+    end
+
+    # The manifest of an open session file, with each snapshot's parts read
+    # back as [parts, meta] (live: and checkpoints:, by position).
+    def read(io)
+      size = io.size
+      raise ArgumentError, 'not a session file' if size < FOOTER
+      footer = io.pread(FOOTER, size - FOOTER)
+      version, offset, length = footer.byteslice(MAGIC.bytesize..).unpack('L<Q<Q<')
+      raise ArgumentError, 'not a session file' unless footer.start_with?(MAGIC) && offset + length + FOOTER == size
+      raise ArgumentError, "unsupported session file version #{version}" unless version == VERSION
+      manifest = JSON.parse(io.pread(length, offset))
+      at = manifest.fetch('kv_bytes')
+      load = lambda do |snapshots|
+        snapshots.map do |snapshot|
+          parts = snapshot.fetch('sizes').map do |bytes|
+            data = io.pread(bytes, at)
+            raise IOError, 'short session read' unless data.bytesize == bytes
+            at += bytes
+            data
+          end
+          [parts, decode(snapshot['meta'])]
+        end
+      end
+      manifest.merge('live' => load.call(manifest.fetch('live')),
+                     'checkpoints' => manifest.fetch('checkpoints').map { |position, snapshots| [position, load.call(snapshots)] })
+    end
+
+    # Plain JSON values stay as they are; strings, symbols and hashes are
+    # tagged, so that each comes back as itself.
+    def encode(value)
+      case value
+      when nil, true, false, Integer, Float then value
+      when String then {'s' => Base64.strict_encode64(value)}
+      when Symbol then {'y' => value.to_s}
+      when Array then value.map { |v| encode(v) }
+      when Hash then {'h' => value.map { |k, v| [encode(k), encode(v)] }}
+      else raise ArgumentError, "a session cannot hold #{value.class}"
+      end
+    end
+
+    def decode(value)
+      case value
+      when Array then value.map { |v| decode(v) }
+      when Hash
+        if value.key?('s') then Base64.strict_decode64(value['s'])
+        elsif value.key?('y') then value['y'].to_sym
+        elsif value.key?('h') then value['h'].to_h { |k, v| [decode(k), decode(v)] }
+        else raise ArgumentError, 'invalid session metadata'
+        end
+      else value
+      end
+    end
+  end
+end
+
+--- lib/citri/hf_cache.rb ---
+require 'fileutils'
+require 'json'
+require 'net/http'
+require 'pathname'
+require 'uri'
+
+module Citri
+  # Files of Hugging Face model repositories, kept in the Hugging Face hub
+  # cache as llama.cpp and huggingface_hub keep them, so either can reuse the
+  # other's downloads. A file is fetched as of the commit main points to; the
+  # commit is looked up on each call, and the last one seen is used when the
+  # Hub cannot be reached.
+  #
+  #   blobs/<content hash>                 the bytes, stored once
+  #   snapshots/<commit>/<path> -> blob    each commit's view of the files
+  #   refs/main                            the last commit main pointed to
+  module HFCache
+    PARTIAL = '.downloadInProgress'.freeze
+
+    module_function
+
+    # A mirror, named as llama.cpp names it (MODEL_ENDPOINT, else HF_ENDPOINT).
+    def endpoint
+      url = [ENV['MODEL_ENDPOINT'], ENV['HF_ENDPOINT']].find { |v| v.to_s != '' } || 'https://huggingface.co'
+      url.chomp('/') + '/'
+    end
+
+    def root
+      if (dir = ENV['HF_HUB_CACHE'] || ENV['HUGGINGFACE_HUB_CACHE']).to_s != '' then dir
+      elsif ENV['HF_HOME'].to_s != '' then File.join(ENV['HF_HOME'], 'hub')
+      elsif ENV['XDG_CACHE_HOME'].to_s != '' then File.join(ENV['XDG_CACHE_HOME'], 'huggingface', 'hub')
+      else File.join(Dir.home, '.cache', 'huggingface', 'hub')
+      end
+    end
+
+    # The local path of +path+ in +repo+ ("owner/name"), downloaded if needed.
+    def fetch(repo, path)
+      raise ArgumentError, "invalid repository: #{repo}" unless repo.match?(%r{\A[\w.-]+/[\w.-]+\z})
+      raise ArgumentError, "invalid path: #{path}" if path.split('/').any? { |p| ['', '.', '..'].include?(p) }
+      dir = File.join(root, "models--#{repo.sub('/', '--')}")
+      commit = commit(repo, dir)
+      final = File.join(dir, 'snapshots', commit, path)
+      return final if File.exist?(final)
+      raise IOError, "#{repo}/#{path} is not in the Hugging Face cache, and the Hub is unreachable" if offline?
+      entry = tree(repo, commit).find { |f| f['path'] == path } or raise ArgumentError, "#{repo} has no #{path}"
+      oid = entry.dig('lfs', 'oid') || entry.fetch('oid')
+      blob = File.join(dir, 'blobs', oid)
+      lock(dir, oid) do
+        download("#{endpoint}#{repo}/resolve/#{commit}/#{path}", blob, entry.fetch('size'), path) unless File.exist?(blob)
+        unless File.exist?(final)
+          FileUtils.mkdir_p(File.dirname(final))
+          File.symlink(relative(blob, File.dirname(final)), final)
+        end
+      end
+      final
+    end
+
+    # The commit main points to now, or the last one seen when offline.
+    def commit(repo, dir)
+      (@commits ||= {})[repo] ||= resolve(repo, dir)
+    end
+
+    def resolve(repo, dir)
+      ref = File.join(dir, 'refs', 'main')
+      unless offline?
+        begin
+          main = get_json("api/models/#{repo}/refs").fetch('branches').find { |b| b['name'] == 'main' }
+          commit = main&.fetch('targetCommit')
+          if commit&.match?(/\A\h{40}\z/)
+            FileUtils.mkdir_p(File.dirname(ref))
+            File.write("#{ref}.tmp", commit)
+            File.rename("#{ref}.tmp", ref)
+            return commit
+          end
+        rescue SystemCallError, IOError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPError, JSON::ParserError, KeyError => e
+          warn "citri: cannot reach the Hugging Face Hub (#{e.message}); using the cache"
+          @offline = true
+        end
+      end
+      commit = File.read(ref).strip if File.file?(ref)
+      raise IOError, "#{repo} is not in the Hugging Face cache, and the Hub is unreachable" unless commit&.m
