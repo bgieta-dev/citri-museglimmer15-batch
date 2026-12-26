@@ -159,9 +159,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def self.tree(handle,position,anchor,width,sampling,pace)
       raw = handle.lattice(position,anchor)
       temperature = sampling.temperature.zero? ? 1.0 : sampling.temperature
-      room = width > 8 ? 15 : 7
+      room = width > 8 ? 15 : width-1
       nodes = grow(raw,room,temperature,known = {})
-      ids = 7
+      ids = [room, 7].min
       ms = DRAFT_MS+verify_ms(position,false)
       if room > 7
         extra = verify_ms(position,true)-verify_ms(position,false)

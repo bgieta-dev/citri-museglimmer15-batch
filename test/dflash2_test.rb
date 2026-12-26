@@ -139,4 +139,10 @@ class DFlash2Test < Minitest::Test
     fast.add(1e9, 1e8)
     assert_equal [7, 0], tree([0.99]*15, pace: fast).values_at(0, 2).then { |a, b| [a.size, b] }
   end
+
+  def test_a_narrow_tree_fills_its_rows
+    ids, parents, rests = tree([0.9]*7, width: 4)
+    assert_equal [[100, 101, 102], [nil, 0, 1, 2], 0], [ids, parents, rests]
+    assert_equal tree([0.4]+[0.8]*6, width: 8).first.first(3), tree([0.4]+[0.8]*6, width: 4).first
+  end
 end
