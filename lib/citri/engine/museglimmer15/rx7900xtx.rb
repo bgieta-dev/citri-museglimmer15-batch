@@ -31,6 +31,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
       '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
       '--parallel N' => 'Requests that take turns; more wait (default 1)',
+      '--enable-batch-decode' => 'Decode the requests of --parallel together (default: they take turns)',
       '--gpu-sessions N' => 'Sessions kept in GPU memory (default: as many as fit beside the image encoder)',
       '--cache-sessions N' => 'Deprecated, has no effect: --cache-size alone limits the prompt cache',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
@@ -47,13 +48,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, gpu_sessions: nil, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, recode: nil, share_drafter: false)
+                 tolerant_tool_calls: false, recode: nil, share_drafter: false, batch_decode: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
     @tolerant_tool_calls = tolerant_tool_calls
+    raise ArgumentError, 'batch-decode must be enabled or disabled' unless [true, false].include?(batch_decode)
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
     model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     gpu_index = integer('gpu', gpu) if gpu
@@ -101,9 +103,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise ArgumentError, '--parallel needs a drafter that stays in GPU memory: lower --context-size or pass --disable-draft'
     end
     @context_size = build.capacity
+    if batch_decode
+      refusal = self.class.batch_refusal(draft: draft, share: build.share, images: !!@images, sessions: sessions, parallel: @parallel)
+      warn "warning: batch decode is off, requests take turns: #{refusal}" if refusal
+    end
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
                                  images: @images, image_token: @image_token, share_drafter: build.share, build: build,
-                                 gpu_sessions: sessions)
+                                 gpu_sessions: sessions, batch: batch_decode && !refusal)
     @cache.allocate(@defaults)
     if @images && (room = @cache.room_for_images) < @images.gpu_bytes
       @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
@@ -116,6 +122,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
 
   DEFAULT_CONTEXT = 262_144
+
+  # Why the requests cannot decode together (nil if they can).
+  def self.batch_refusal(draft:, share:, images:, sessions:, parallel:)
+    return 'there is no drafter' unless draft
+    return 'the drafter shares GPU memory' if share
+    return 'image input is on (pass --disable-vision)' if images
+    return '--parallel is 1' unless parallel > 1
+    "the GPU holds #{sessions} sessions, fewer than --parallel #{parallel}" if sessions < parallel
+  end
 
   # The graphs that fit any request (MusePromptCache.plan), with a warning
   # when the drafter shares GPU memory or the context is smaller than asked,

@@ -13,6 +13,7 @@ class RunSessions
     @model = opts[:model]
     @draft = opts[:draft]
     @concurrency = opts[:concurrency]
+    @first = opts[:first]
     @context = opts[:context]
     @limit = opts[:limit]
     @temperature = opts[:temperature]
@@ -22,7 +23,7 @@ class RunSessions
     @out = opts[:out]
   end
 
-  attr_reader :engine_dir, :core_dir, :model, :draft, :concurrency, :context, :limit, :temperature, :seeds, :batch, :stagger, :out
+  attr_reader :engine_dir, :core_dir, :model, :draft, :concurrency, :first, :context, :limit, :temperature, :seeds, :batch, :stagger, :out
 
   def run
     $LOAD_PATH.unshift(File.join(core_dir, 'lib'), File.join(engine_dir, 'lib'))
@@ -34,10 +35,10 @@ class RunSessions
       prompts = PROMPT_FILES.map { |f| [f, muse::Vocab.tokens(vocab, File.binread(f).force_encoding('UTF-8'))] }
       filler = muse::Vocab.tokens(vocab, File.binread(FILLER).force_encoding('UTF-8'))
       cache = engine.prompt_cache
-      results = (0...concurrency).map do |i|
+      results = (first...first+concurrency).map do |i|
         spec = prompt_for(i, prompts, filler)
         Thread.new do
-          sleep(stagger * i) if stagger.positive?
+          sleep(stagger * (i - first)) if stagger.positive?
           sampling = muse::Sampling.new(temperature: temperature, presence_penalty: 0.0, repetition_penalty: 1.0)
           tokens = []
           cache.generate(spec[:ids], limit, sampling: sampling, seed: seeds[i % seeds.size], reuse: false) do |id|
@@ -85,13 +86,14 @@ class RunSessions
   end
 end
 
-options = {limit: 512, temperature: 0.0, seeds: [1, 2], batch: false, stagger: 0.0}
+options = {first: 0, limit: 512, temperature: 0.0, seeds: [1, 2], batch: false, stagger: 0.0}
 OptionParser.new do |o|
   o.on('--engine DIR') { |v| options[:engine] = v }
   o.on('--core DIR') { |v| options[:core] = v }
   o.on('--model FILE') { |v| options[:model] = v }
   o.on('--draft FILE') { |v| options[:draft] = v }
   o.on('--concurrency N', Integer) { |v| options[:concurrency] = v }
+  o.on('--first I', Integer) { |v| options[:first] = v }
   o.on('--context C', Integer) { |v| options[:context] = v }
   o.on('--limit N', Integer) { |v| options[:limit] = v }
   o.on('--temperature T', Float) { |v| options[:temperature] = v }

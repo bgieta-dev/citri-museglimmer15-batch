@@ -7,6 +7,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # caller verifies the rows and commits and injects before delivering.
   class MuseDecoding
     attr_reader :anchor, :sampling, :rounds, :emitted, :proposed, :accepted, :pace, :limit, :last_ids, :last_parents
+    attr_writer :emit
 
     def initialize(vocab, anchor, limit, sampling, rng, draft_rng, min_survival: DFlash2::MIN_SURVIVAL, &emit)
       @vocab = vocab

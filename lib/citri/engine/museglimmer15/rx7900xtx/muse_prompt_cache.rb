@@ -4,6 +4,7 @@ require_relative 'core'
 require_relative 'muse_glimmer'
 require_relative 'muse_sampling'
 require_relative 'muse_speculative'
+require_relative 'muse_batch'
 require_relative 'shared_region'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -99,15 +100,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # share device memory (SharedRegion); the drafter's features then wait
     # in a ring until decoding. build: graphs (from build) for the first
     # bind, if its capacity and sharing match. gpu_sessions: the sessions that
-    # the GPU holds, one if the drafter shares memory.
+    # the GPU holds, one if the drafter shares memory. batch: decode the
+    # requests together (MuseBatch); needs a drafter that stays, no images and
+    # a session for every request.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, gpu_sessions: 1, **options)
+                   build: nil, gpu_sessions: 1, batch: false, **options)
       super(capacity, **options)
       @resident_sessions = gpu_sessions
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
-      @build = build
+      @batched = batch
+      @build = (build unless batch)
     end
 
     attr_reader :resident_sessions
@@ -148,6 +152,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def release_device
+      @batch&.lose
+      @batch = nil
       @lifetime&.close
       @lifetime = nil
     end
@@ -166,13 +172,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @lifetime = Compute::Lifetime.new
       build, @build = @build, nil
       unless build && build.capacity == @capacity && build.share == @share_drafter
-        build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter)
+        build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter, lanes: @batched)
       end
       graphs = build.body + [build.head]
       # With images encoded on the GPU, the drafter stays in a region of its
       # own when it does not share one, so that the encoder can take its
       # memory (make_room).
-      @slots = SessionSlots.new(build.body + [build.drafter].compact, @resident_sessions) unless @share_drafter
+      @slots = SessionSlots.new(build.body + [build.drafter].compact, @resident_sessions, aliases: @batched) unless @share_drafter
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
                 elsif build.drafter && @images
@@ -196,6 +202,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @drafter&.rewind(nil, slot: slot)
       end
       @slots&.use(0)
+      if @batched
+        @batch = MuseBatch.new(@target, @drafter, @capacity, @slots, drive: method(:drive_generation), release: method(:release_graph))
+      end
       if @images
         @vram = VRAMCounter.new(Compute.pci_address(@target.context))
         @images.gpu_address = @vram.address
@@ -353,6 +362,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       restore_drafter(boundary, timings) if @share_drafter
       rng = Random.new(seed)
       token = sampling.sample(@target.step(ids.last), rng)
+      if @batch && !sampling.penalties? && !ids.any?(&:negative?)
+        # Not deferred: other requests use the target next.
+        @drafter.inject(boundary, 0, 1)
+        decoding = MuseDecoding.new(@vocab, token, limit, sampling, rng, Random.new(seed ^ 0x85ebca6b))
+        timings&.finish_prompt
+        batch = @batch
+        lend_generation { batch.run(slot, decoding, &emit) }
+        timings&.record_drafts(decoding.proposed, decoding.accepted)
+        return
+      end
       @drafter&.inject(boundary, 0, 1, defer: true)
       timings&.finish_prompt
       if @drafter
