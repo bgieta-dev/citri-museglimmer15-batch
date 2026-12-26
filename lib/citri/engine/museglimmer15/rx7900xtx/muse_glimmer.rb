@@ -795,6 +795,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       reserve_session(words).tap { |offset| @zero << [offset, words] }
     end
 
+    # Views of every session slot after the arena's own words, so that
+    # shaders reach any session whichever slot is in use.
+    def alias_sessions(count)
+      return unless @session_span
+      @alias_base = (@words + PAGE_WORDS-1) / PAGE_WORDS * PAGE_WORDS
+      @alias_count = count
+    end
+
+    def session_words = @session_span.last - @session_span.first
+    def buffer_bytes = @alias_base ? (@alias_base + @alias_count*session_words)*4 : super
+    # The words from a cache address to the same one in slot's view.
+    def session_shift(slot) = @alias_base && slot ? @alias_base + slot*session_words - @session_span.first : 0
+    public :alias_sessions, :session_words, :buffer_bytes, :session_shift
+    attr_reader :alias_base
+    public :alias_base
+
     # The words of each allocation that reserve_session will make.
     def session_parts
       blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32

@@ -101,10 +101,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     attr_reader :count, :current
 
-    def initialize(graphs, count)
+    def initialize(graphs, count, aliases: false)
       @graphs, @count, @current = graphs, count, 0
       @bytes = self.class.bytes(graphs)
       @members = []
+      graphs.each { |g| g.alias_sessions(count) } if aliases
     end
 
     def place(graph, ctx, lifetime)
@@ -117,6 +118,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       before = @graphs.take_while { |g| !g.equal?(graph) }
       Compute.check(Compute.place_in_region(ctx, @region, self.class.bytes(before), [start, length].pack('Q*')))
+      return unless graph.alias_base
+      Compute.check(Compute.place_aliases(ctx, @region, graph.alias_base*4, length, self.class.bytes(before), @bytes, @count))
     end
 
     def keep(graph, ctx); end

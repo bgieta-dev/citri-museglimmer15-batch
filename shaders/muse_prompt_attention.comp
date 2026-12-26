@@ -48,6 +48,12 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
 // a verification's rows may branch, so that a row's cache slot (pos) runs
 // ahead of its position in the text, which is then the word at rope.
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,rope,seen; } p;
+// A lane of a batch of sessions: first is the address of the words from
+// this session's caches to the ones at k and v; position IDLE: no session.
+layout(constant_id=0) const uint LANED=0;
+#define FIRST (LANED!=0 ? 0u : p.first)
+#define IDLE 0xffffffffu
+uint cache_shift=0;
 #define DIM 128
 #define KEYS 32
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
@@ -103,7 +109,7 @@ bool visible(uint slot,uint pos) {
 void fetch(uint slot0,uint kvhead,out uint raw[5]) {
     uint i=gl_LocalInvocationIndex, b=i%128;
     uint key=i<128 ? b/4 : 2*(b/8)+b%2, part=i<128 ? b%4 : (b/2)%4;
-    uint at=(i<128 ? p.k : p.v)+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
+    uint at=(i<128 ? p.k : p.v)+cache_shift+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
     [[unroll]] for(uint j=0;j<5;j++) raw[j]=w[at+j];
 }
 // K's threads write sixteen words. V^T holds each channel's pair of keys as
@@ -143,13 +149,13 @@ void copy_ring(uint slot0,uint kvhead) {
         uint words[16], at;
         if(i<key_threads) {
             uint key=i/parts, part=i%parts;
-            uint from=p.k+((slot0+key)*p.kvheads+kvhead)*DIM/2+part*16;
+            uint from=p.k+cache_shift+((slot0+key)*p.kvheads+kvhead)*DIM/2+part*16;
             [[unroll]] for(uint j=0;j<16;j++) words[j]=w[from+j];
             at=key*KEY_STRIDE+part*16;
         } else {
             uint channel=i-key_threads;
             [[unroll]] for(uint b=0;b<2;b++) {
-                uint from=p.v+(((slot0/16+b)*p.kvheads+kvhead)*DIM+channel)*8;
+                uint from=p.v+cache_shift+(((slot0/16+b)*p.kvheads+kvhead)*DIM+channel)*8;
                 [[unroll]] for(uint j=0;j<8;j++) words[8*b+j]=w[from+j];
             }
             at=VALUES+channel*VALUE_STRIDE;
@@ -169,11 +175,15 @@ void main() {
     const uint span=16u, pair=1u;
 #endif
     uint column=lane%16, column_token=column%span;
-    uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*span;
+    uint split=gl_WorkGroupID.x, token0=FIRST+gl_WorkGroupID.y*span;
     uint head=(gl_WorkGroupID.z*WAVES+wave)*pair+column/span, kvhead=(gl_WorkGroupID.z*WAVES*pair)/(p.heads/p.kvheads);
     // The batch writes its keys before attention, so the highest written
     // position is the batch's last.
     last=w[p.pos+p.batch-1];
+    if(LANED!=0) {
+        if(last==IDLE) return;
+        cache_shift=w[p.first];
+    }
     last_slot=p.ring==0 ? last : min(last,p.ring-1);
     last_ring_slot=p.ring==0 ? last : last%p.ring;
     wrap_base=last-last_ring_slot;
@@ -218,7 +228,7 @@ void main() {
     }
     uint token_pos=w[p.pos+min(token0+column,p.batch-1)];
     float scale=inversesqrt(float(DIM)), poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
-    uint stride=p.heads*p.splits*(DIM+2), row=p.partial+(token0+column-p.first)*stride;
+    uint stride=p.heads*p.splits*(DIM+2), row=p.partial+(token0+column-FIRST)*stride;
     uint chunks=(end-begin+KEYS-1)/KEYS;
     uint codes[5];
     fetch(begin,kvhead,codes);
@@ -468,7 +478,7 @@ void main() {
     }
     // Accumulator element i of tile d is channel 16d+2i+half_row.
     uint stride=p.heads*p.splits*(DIM+2);
-    uint dst=p.partial+(token0+column_token-p.first)*stride+(head*p.splits+split)*(DIM+2);
+    uint dst=p.partial+(token0+column_token-FIRST)*stride+(head*p.splits+split)*(DIM+2);
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
     [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++)
         values[dst+16*d+2*i+half_row]=acc[d][i]+poison;

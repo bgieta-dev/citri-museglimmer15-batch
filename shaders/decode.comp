@@ -46,8 +46,22 @@ layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k,
 // which is what the first workgroups after a weight stream fetch from memory.
 layout(constant_id=0) const uint FIXED_OP=0;
 #define OPCODE (FIXED_OP!=0 ? FIXED_OP-1 : p.op)
+// Rows of a lane (0: the run is one session's). Each lane is a session's
+// run: its cache lies w[p.o] words on, and position IDLE marks no session.
+layout(constant_id=1) const uint LANE_ROWS=0;
+#define IDLE 0xffffffffu
+bool writes_no_kv(uint at) {
+    if(LANE_ROWS==0) return token>0 && w[at]==w[at-1];
+    return w[at]==IDLE || (token%LANE_ROWS!=0 && w[at]==w[at-1]);
+}
+#define CACHE_BASE (p.b+(LANE_ROWS!=0 ? w[p.o] : 0u))
 #else
 #define OPCODE p.op
+#define IDLE 0xffffffffu
+bool writes_no_kv(uint at) {
+    return false;
+}
+#define CACHE_BASE p.b
 #endif
 shared float scratch[64];
 uint lane = gl_LocalInvocationID.x;
@@ -265,6 +279,9 @@ void attention() {
 shared float denominators[4];
 void attention_long() {
     uint dim=p.d, head=row/(dim/16), channel=(row%(dim/16))*16+lane%16;
+#ifdef PROMPT
+    if(LANE_ROWS!=0 && w[p.l]==IDLE) return;
+#endif
     uint pos=w[p.e];
     if(pos<p.h) return;
     // k set: tiles of a size derived from the batch's last position (word l)
@@ -557,7 +574,7 @@ void quantize_peak() {
 // f 1 for the value layout, g channels per head.
 void cache_bf16() {
 #ifdef PROMPT
-    if(token>0 && w[p.c]==w[p.c-1]) return;
+    if(writes_no_kv(p.c)) return;
 #endif
     uint i=row*64+lane;
     if(i>=p.d) return;
@@ -565,7 +582,7 @@ void cache_bf16() {
     float x=clamp(uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u),-65504.0,65504.0);
     uint slot=w[p.c]%p.e;
     uint at=p.f==0 ? slot*p.d+i : ((slot/16)*p.d+i)*16+slot%16;
-    halves[2*p.b+at]=float16_t(x);
+    halves[2*CACHE_BASE+at]=float16_t(x);
 }
 // Full-attention K/V: 4-bit asymmetric groups of 32 channels, FP16 scale
 // and fractional offset (span/15, low/scale), codes rtne(x/scale - offset)
@@ -573,7 +590,7 @@ void cache_bf16() {
 // a vector, b cache, c position word, d groups per position.
 void cache_q4() {
 #ifdef PROMPT
-    if(token>0 && w[p.c]==w[p.c-1]) return;
+    if(writes_no_kv(p.c)) return;
 #endif
     uint group=row*2+lane/32, at=group*32+lane%32;
     if(group>=p.d) return;
@@ -585,7 +602,7 @@ void cache_q4() {
     uint code=uint(clamp(roundEven(x/scale-offset),0.0,15.0));
     uint nibble=code<<(4*(lane%8));
     nibble|=subgroupShuffleXor(nibble,1); nibble|=subgroupShuffleXor(nibble,2); nibble|=subgroupShuffleXor(nibble,4);
-    uint base=p.b+(w[p.c]*p.d+group)*5;
+    uint base=CACHE_BASE+(w[p.c]*p.d+group)*5;
     if(lane%32==0) w[base]=packHalf2x16(vec2(scale,offset));
     if(lane%8==0) w[base+1+(lane%32)/8]=nibble;
 }

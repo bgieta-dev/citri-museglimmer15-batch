@@ -11,25 +11,28 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=0,std430) buffer HalfArena { float16_t halves[]; };
 // at: the cache or the rows; size: values (words, or FP16 in a ring) of a
 // row; ring: a sliding-window cache's slots; kind: see place().
-layout(push_constant) uniform Params { uint moves,at,size,ring,kind; } p;
+layout(push_constant) uniform Params { uint moves,at,size,ring,kind,lane_rows,shift; } p;
 #define FEATURES 0
 #define FULL 1
 #define RING_KEYS 2
 #define RING_VALUES 3
 
-uint place(uint row,uint i) {
-    if(p.kind==FEATURES) return p.at+row*p.size+i;
-    uint slot=w[p.moves+1]+row;
-    if(p.kind==FULL) return p.at+slot*p.size+i;
+uint place(uint moves,uint row,uint i,uint lane) {
+    if(p.kind==FEATURES) return p.at+(lane+row)*p.size+i;
+    uint base=p.at+(p.shift!=0 ? w[p.shift+lane] : 0u);
+    uint slot=w[moves+1]+row;
+    if(p.kind==FULL) return base+slot*p.size+i;
     slot%=p.ring;
-    return 2*p.at+(p.kind==RING_KEYS ? slot*p.size+i : ((slot/16)*p.size+i)*16+slot%16);
+    return 2*base+(p.kind==RING_KEYS ? slot*p.size+i : ((slot/16)*p.size+i)*16+slot%16);
 }
 
 void main() {
-    uint i=gl_GlobalInvocationID.x, count=w[p.moves];
+    uint i=gl_GlobalInvocationID.x;
+    uint lane=gl_WorkGroupID.y*p.lane_rows, moves=p.moves+4*lane;
+    uint count=w[moves];
     if(i>=p.size) return;
     for(uint m=0;m<count;m++) {
-        uint from=place(w[p.moves+2+2*m],i), to=place(w[p.moves+3+2*m],i);
+        uint from=place(moves,w[moves+2+2*m],i,lane), to=place(moves,w[moves+3+2*m],i,lane);
         if(p.kind<RING_KEYS) w[to]=w[from];
         else halves[to]=halves[from];
     }

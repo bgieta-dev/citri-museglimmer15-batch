@@ -13,6 +13,7 @@ int citri_region_select(CitriRegion *r, uint64_t base);
 int citri_pci_address(Compute *c, char out[16]);
 uint64_t citri_region_alignment(Compute *c);
 int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uint64_t *ranges, uint32_t count);
+int citri_place_aliases(Compute *c, CitriRegion *r, uint64_t start, uint64_t length, uint64_t offset, uint64_t stride, uint32_t count);
 int citri_side_create(Compute *c, uint64_t bytes);
 int citri_side_copy(Compute *c, const uint64_t *triples, uint32_t count, int to_side);
 int citri_keep_image(Compute *c, const uint64_t *ranges, uint32_t count);

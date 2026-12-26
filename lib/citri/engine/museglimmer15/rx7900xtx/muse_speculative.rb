@@ -1,4 +1,5 @@
 require_relative 'base'
+require_relative 'muse_decoding'
 require_relative 'muse_verifier'
 require_relative 'muse_drafter'
 require_relative 'muse_sampling'
@@ -146,60 +147,34 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   module MuseDFlash
     def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival, between: nil)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
-      rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
-      emit = lambda do |id|
-        break false if Vocab.eog?(vocab, id)
-        yield id
-        emitted += 1
-        emitted < limit
-      end
-      pace = DFlash2::Pace.new
-      live = emit.call(anchor)
+      decoding = MuseDecoding.new(vocab, anchor, limit, sampling, rng, draft_rng, min_survival: min_survival) { |id| yield id }
+      live = decoding.start
       while live
-        sampling = sampling.after_token(anchor)
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        proposals, ids, parents = [], [], nil
-        if fits && sampling.penalties?
-          # Penalties count the tokens before each row, for a chain of rows.
-          proposals = DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival)
-          ids = proposals.map(&:first)
-        elsif fits
-          ids, parents, ms = DFlash2.tree(d, pos, anchor, fits, sampling, pace)
-        end
+        ids, parents, proposals = decoding.propose(d, pos, fits)
         elapsed[:draft] += clock.call-t
         t = clock.call
-        rows = v.verify([anchor]+ids, parents: parents)
+        rows = v.verify([decoding.anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
-        good, next_id, sampling = DFlash2.accept(proposals, rows.first(1+proposals.size), sampling, rng)
-        path = (1..good).to_a
-        if parents
-          more, next_id, sampling = DFlash2.follow(ids, parents, rows, good, next_id, sampling, rng)
-          path += more
-          pace.add(path.size+1, ms)
-        end
+        path, next_id, = decoding.settle(rows)
         v.commit([0]+path)
-        good = path.size
         t = clock.call
-        d.inject(pos, 0, 1+good, defer: true)
+        d.inject(pos, 0, 1+path.size, defer: true)
         elapsed[:features] += clock.call-t
-        rounds += 1
-        if rounds == 20 && ENV['CITRI_PROFILE_DRAFT']
+        decoding.note_round
+        if decoding.rounds == 20 && ENV['CITRI_PROFILE_DRAFT']
           d.times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'draft GPU %-50s %8.3f ms' % [name, ms] }
           if ids.size == width-1
             v.verification_times(width).sort_by { |_, ms| -ms }.each { |name, ms| warn "verify #{width} GPU %-50s %8.3f ms" % [name, ms] }
           end
         end
-        accepted += good
-        proposed += ids.size
-        path.each { |row| live = emit.call(ids[row-1]); break unless live }
-        anchor = next_id
-        live = emit.call(anchor) if live
+        live = decoding.deliver(path, next_id)
         between&.call if live
       end
-      [rounds, emitted, proposed, accepted, elapsed]
+      [decoding.rounds, decoding.emitted, decoding.proposed, decoding.accepted, elapsed]
     end
   end
 end

@@ -3,6 +3,8 @@ set -euo pipefail
 host=${CITRI_HOST:-user@gpu-host}
 engine=$(cd "$(dirname "$0")/.." && pwd)
 core=$(cd "$engine/../citri" && pwd)
+exec 9>/tmp/citri-cpu-check.lock
+flock 9
 ssh -o BatchMode=yes "$host" 'mkdir -p ~/glimmer/batch/core ~/glimmer/batch/engine'
 rsync -a --delete --exclude .git --exclude /build --exclude /deps "$core/" "$host:glimmer/batch/core/"
 rsync -a --delete --exclude .git --exclude /build --exclude /deps "$engine/" "$host:glimmer/batch/engine/"

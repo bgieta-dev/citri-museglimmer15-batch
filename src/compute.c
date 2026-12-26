@@ -26,6 +26,7 @@ struct CitriRegion {
 typedef struct {
     CitriRegion *region;
     VkDeviceSize start, length, offset; // in the arena, and in the region
+    int fixed; // bound to offset directly, not moved by select
 } Placement;
 
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
@@ -37,6 +38,7 @@ struct Compute {
     VkQueue queue;
     VkPhysicalDevice gpu;
     uint32_t bytes, mapped_bytes, family;
+    VkDeviceSize upload_bytes; // upload only up to here (fixed placements sit after)
     VkBuffer local_buffer, workspace;
     VkDeviceMemory workspace_memory;
     uint32_t workspace_bytes;
@@ -549,6 +551,8 @@ static VkResult bind_sparse(VkDevice device, VkQueue queue, uint32_t count, cons
     return rc;
 }
 
+static VkDeviceSize placement_base(const Placement *p) { return p->fixed ? 0 : p->region->base; }
+
 static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
@@ -572,7 +576,7 @@ static int allocate_local(Compute *c) {
             Placement *p = &c->placements[k];
             if (p->region->type != type || !(req.memoryTypeBits & (1u << type)) || p->offset % req.alignment ||
                 p->start < end || p->start % req.alignment || p->length % req.alignment ||
-                p->start + p->length > req.size || p->region->base + p->offset + p->length > p->region->bytes)
+                p->start + p->length > req.size || placement_base(p) + p->offset + p->length > p->region->bytes)
                 return VK_ERROR_INITIALIZATION_FAILED;
             placed += p->length;
             end = p->start + p->length;
@@ -599,7 +603,7 @@ static int allocate_local(Compute *c) {
             if (k == c->placement_count) break;
             Placement *p = &c->placements[k];
             binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = p->length, .memory = p->region->memory,
-                                              .memoryOffset = p->region->base + p->offset};
+                                              .memoryOffset = placement_base(p) + p->offset};
             at = start + p->length;
         }
         VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
@@ -667,7 +671,7 @@ void citri_region_free(CitriRegion *r) {
 }
 
 // Binds every user's ranges to memory (VK_NULL_HANDLE unbinds them).
-static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
+static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory, int moving_only) {
     if (!r->user_count) return VK_SUCCESS;
     uint32_t total = 0, n = 0;
     for (uint32_t u = 0; u < r->user_count; ++u) total += r->users[u]->placement_count;
@@ -680,9 +684,9 @@ static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
             infos[u] = (VkSparseBufferMemoryBindInfo){.buffer = c->local_buffer, .pBinds = binds + n};
             for (uint32_t k = 0; k < c->placement_count; ++k) {
                 Placement *p = &c->placements[k];
-                if (p->region != r) continue;
+                if (p->region != r || (moving_only && p->fixed)) continue;
                 binds[n++] = (VkSparseMemoryBind){.resourceOffset = p->start, .size = p->length, .memory = memory,
-                                                  .memoryOffset = memory ? r->base + p->offset : 0};
+                                                  .memoryOffset = memory ? placement_base(p) + p->offset : 0};
                 ++infos[u].bindCount;
             }
         }
@@ -698,7 +702,7 @@ static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
 int citri_region_release(CitriRegion *r) {
     if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
-    if (rc == VK_SUCCESS) rc = bind_region_users(r, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = bind_region_users(r, VK_NULL_HANDLE, 0);
     if (rc != VK_SUCCESS) return rc;
     vkFreeMemory(r->device, r->memory, NULL);
     r->memory = VK_NULL_HANDLE;
@@ -714,7 +718,7 @@ int citri_region_acquire(CitriRegion *r) {
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r->bytes, .memoryTypeIndex = r->type};
     VkDeviceMemory memory;
     if ((rc = vkAllocateMemory(r->device, &alloc, NULL, &memory)) != VK_SUCCESS) return rc;
-    if ((rc = bind_region_users(r, memory)) != VK_SUCCESS) { vkFreeMemory(r->device, memory, NULL); return rc; }
+    if ((rc = bind_region_users(r, memory, 0)) != VK_SUCCESS) { vkFreeMemory(r->device, memory, NULL); return rc; }
     r->memory = memory;
     return VK_SUCCESS;
 }
@@ -726,13 +730,13 @@ int citri_region_select(CitriRegion *r, uint64_t base) {
     for (uint32_t u = 0; u < r->user_count; ++u)
         for (uint32_t k = 0; k < r->users[u]->placement_count; ++k) {
             Placement *p = &r->users[u]->placements[k];
-            if (p->region == r && base + p->offset + p->length > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+            if (p->region == r && !p->fixed && base + p->offset + p->length > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
         }
     VkDeviceSize before = r->base;
     VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
     if (rc != VK_SUCCESS) return rc;
     r->base = base;
-    if ((rc = bind_region_users(r, r->memory)) != VK_SUCCESS) r->base = before;
+    if ((rc = bind_region_users(r, r->memory, 1)) != VK_SUCCESS) r->base = before;
     return rc;
 }
 
@@ -782,6 +786,28 @@ int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uin
         placements[i] = (Placement){.region = r, .start = ranges[2*k], .length = ranges[2*k+1], .offset = offset};
         offset += ranges[2*k+1];
     }
+    return VK_SUCCESS;
+}
+
+/* Fixed views of a region's session slots at the end of the arena: count
+ * ranges of length bytes from start, bound to offset + i*stride, which
+ * select does not move. The upload stops before them. */
+int citri_place_aliases(Compute *c, CitriRegion *r, uint64_t start, uint64_t length, uint64_t offset, uint64_t stride, uint32_t count) {
+    if (c->local_buffer || !r || r->device != c->device || !count || !length ||
+        start + count*length != c->bytes || offset + (count-1)*stride + length > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+    int user = 0;
+    for (uint32_t k = 0; k < c->placement_count; ++k) {
+        user |= c->placements[k].region == r;
+        if (c->placements[k].start + c->placements[k].length > start) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!user) return VK_ERROR_INITIALIZATION_FAILED;
+    Placement *placements = realloc(c->placements, (c->placement_count + count) * sizeof(*placements));
+    if (!placements) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    c->placements = placements;
+    for (uint32_t i = 0; i < count; ++i)
+        placements[c->placement_count++] = (Placement){.region = r, .start = start + i*length, .length = length,
+                                                       .offset = offset + i*stride, .fixed = 1};
+    c->upload_bytes = start;
     return VK_SUCCESS;
 }
 
@@ -935,7 +961,9 @@ int citri_upload_region(Compute *c, Compute *owner, uint32_t offset) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(tmp, &begin));
-    VkBufferCopy copy = {offset, offset, c->bytes-offset};
+    uint64_t end = c->upload_bytes ? c->upload_bytes : c->bytes;
+    if (end < offset) end = offset;
+    VkBufferCopy copy = {offset, offset, end - offset};
     vkCmdCopyBuffer(tmp, c->buffer, c->local_buffer, 1, &copy);
     memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

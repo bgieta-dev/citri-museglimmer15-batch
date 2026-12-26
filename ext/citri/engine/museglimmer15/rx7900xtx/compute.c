@@ -275,6 +275,11 @@ static VALUE r_place_in_region(VALUE self, VALUE ctx, VALUE region, VALUE offset
                                          (uint32_t)pairs));
 }
 
+static VALUE r_place_aliases(VALUE self, VALUE ctx, VALUE region, VALUE start, VALUE length, VALUE offset, VALUE stride, VALUE count) {
+    return INT2NUM(citri_place_aliases(gpu(ctx), region_of(region), NUM2ULL(start), NUM2ULL(length), NUM2ULL(offset), NUM2ULL(stride),
+                                       NUM2UINT(count)));
+}
+
 static VALUE r_side_create(VALUE self, VALUE ctx, VALUE bytes) {
     return INT2NUM(citri_side_create(gpu(ctx), NUM2ULL(bytes)));
 }
@@ -495,6 +500,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "acquire_region", r_acquire_region, 1);
     rb_define_singleton_method(mod, "pci_address", r_pci_address, 1);
     rb_define_singleton_method(mod, "place_in_region", r_place_in_region, 4);
+    rb_define_singleton_method(mod, "place_aliases", r_place_aliases, 7);
     rb_define_singleton_method(mod, "side_create", r_side_create, 2);
     rb_define_singleton_method(mod, "side_copy", r_side_copy, 3);
     rb_define_singleton_method(mod, "keep_image", r_keep_image, 2);

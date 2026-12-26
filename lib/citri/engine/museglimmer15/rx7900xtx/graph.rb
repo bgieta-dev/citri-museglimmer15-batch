@@ -56,6 +56,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def arena_bytes = @storage_bytes || @words * 4
+    def buffer_bytes = arena_bytes
     def resident_arena_bytes = @owner ? 0 : arena_bytes
 
     def resident_weight_bytes
@@ -116,7 +117,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
             region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0,
+      Compute.open(buffer_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0,
                    shared_buffers: shared.size, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
         shared.each_with_index { |source, i| Compute.check(Compute.bind_shared_buffer(ctx, 1+i, source)) }
