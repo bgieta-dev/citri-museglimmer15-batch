@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-host=${CITRI_HOST:-user@gpu-host}
+host=${CITRI_HOST:?set CITRI_HOST to user@gpu-host}
 engine=$(cd "$(dirname "$0")/.." && pwd)
 core=$(cd "$engine/../citri" && pwd)
 exec 9>/tmp/citri-cpu-check.lock
