@@ -10,11 +10,13 @@ Total generated tokens/s across all requests, on one RX 7900 XTX (Mesa 25.2.8), 
 
 | Load | Upstream | This fork | Change |
 | --- | ---: | ---: | ---: |
-| Short prompt, 1 request | 105 | 105 | 1.00x |
-| Short prompt, 2 requests | 112 | 145 | 1.29x |
-| Short prompt, 4 requests | 98 | 192 | 1.96x |
-| 18k-token prompt, 1 request | 218 | 217 | 1.00x |
-| 18k-token prompt, 4 requests | 146 | 259 | 1.77x |
+| Short prompt, 1 request | 88 | 86 | 0.97x |
+| Short prompt, 2 requests | 101 | 140 | 1.40x |
+| Short prompt, 4 requests | 96 | 212 | 2.21x |
+| 18k-token prompt, 1 request | 160 | 110 | n/a |
+| 18k-token prompt, 4 requests | 143 | 286 | 2.01x |
+
+Re-measured 2026-12-29 after span-4 lane attention and the shared 32-column drafter head. The 18k 1-request row is not comparable: this fork's run stopped after 206 of 700 tokens. The 1-request rows are noisy (single runs, temperature 1); the two 4-request rows are the batching gain.
 
 - Conditions: `--parallel 4`, temperature 1, 700 tokens per answer, models `Plato-v2-Fast` INT4 with the `Plato-v4` DFlash drafter from [smoothovalrock](https://huggingface.co/smoothovalrock/Muse-Glimmer-1.5-30B-Plato-v2-GGUF) (check their licence).
 - Short-prompt rows are the mean of two runs, 18k rows are one run. Throughput depends heavily on the text, as it does with any drafter.
