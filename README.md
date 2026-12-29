@@ -2,7 +2,7 @@
 
 An experimental fork of [kazuho/citri-museglimmer15-rx7900xtx](https://github.com/kazuho/citri-museglimmer15-rx7900xtx), which runs Meta's Muse Glimmer 1.5 30B (INT4) with a DFlash drafter on one RX 7900 XTX. All of the engine is Kazuho Oku's work; this fork adds one thing.
 
-Upstream `--parallel` makes requests take turns, so total throughput does not grow with more requests. With `--enable-batch-decode`, up to four requests decode in the same GPU run.
+Upstream `--parallel` makes requests take turns, so total throughput does not grow with more requests. With `--enable-batch-decode`, up to eight requests decode in the same GPU run: 4 sessions as a `[4,4]` lane layout (16 rows), 5 to 8 sessions as `[8,4]` (32 rows). With `--parallel 8`, `--context-size 131072` is required for 8 resident sessions to fit in 24 GB.
 
 ## Results
 
@@ -15,10 +15,12 @@ Total generated tokens/s across all requests, on one RX 7900 XTX (Mesa 25.2.8), 
 | Short prompt, 4 requests | 96 | 212 | 2.21x |
 | 18k-token prompt, 1 request | 160 | 110 | n/a |
 | 18k-token prompt, 4 requests | 143 | 286 | 2.01x |
+| Short prompt, 8 requests | 106 | 238 | 2.25x |
+| 18k-token prompt, 8 requests | 178 | 310 | 1.74x |
 
-Re-measured 2026-12-29 after span-4 lane attention and the shared 32-column drafter head. The 18k 1-request row is not comparable: this fork's run stopped after 206 of 700 tokens. The 1-request rows are noisy (single runs, temperature 1); the two 4-request rows are the batching gain.
+Re-measured 2026-12-29 after span-4 lane attention, the shared 32-column drafter head, the `[8,4]` eight-lane layout and shared 8-lane BF16 projections. The 18k 1-request row is not comparable: this fork's run stopped after 206 of 700 tokens. The 1-request rows are noisy (single runs, temperature 1); the 4- and 8-request rows are the batching gain.
 
-- Conditions: `--parallel 4`, temperature 1, 700 tokens per answer, models `Plato-v2-Fast` INT4 with the `Plato-v4` DFlash drafter from [smoothovalrock](https://huggingface.co/smoothovalrock/Muse-Glimmer-1.5-30B-Plato-v2-GGUF) (check their licence).
+- Conditions: `--parallel 4` (4-request rows) or `--parallel 8 --gpu-sessions 8 --context-size 131072 --disable-vision` (8-request rows), temperature 1, 700 tokens per answer, models `Plato-v2-Fast` INT4 with the `Plato-v4` DFlash drafter from [smoothovalrock](https://huggingface.co/smoothovalrock/Muse-Glimmer-1.5-30B-Plato-v2-GGUF) (check their licence).
 - Short-prompt rows are the mean of two runs, 18k rows are one run. Throughput depends heavily on the text, as it does with any drafter.
 - Prompt processing is unchanged (18k tokens in 15.6 s on both).
 - Reproduce with `python3 tools/http_bench.py NAME` against a server on port 8090.
