@@ -28,6 +28,7 @@ Re-measured 2026-12-29 after span-4 lane attention, the shared 32-column drafter
 - Conditions: `--parallel 4` (4-request rows) or `--parallel 8 --gpu-sessions 8 --context-size 131072 --disable-vision` (8-request rows), temperature 1, 700 tokens per answer, models `Plato-v2-Fast` INT4 with the `Plato-v4` DFlash drafter from [smoothovalrock](https://huggingface.co/smoothovalrock/Muse-Glimmer-1.5-30B-Plato-v2-GGUF) (check their licence). 16-request rows use a 32k or 49k prompt and 512 tokens per answer at temperature 1, seeds 1, 2 (`tools/run_sessions.rb --concurrency 16 --context 32768 --batch`).
 - Short-prompt rows are the mean of two runs, 18k rows are one run. Throughput depends heavily on the text, as it does with any drafter.
 - Prompt processing is unchanged (18k tokens in 15.6 s on both).
+- Tried, no gain (reverted): KSPLIT=2 on the 64-token verify kernels; 64-token vchunks instead of 128; full-cache lane attention with 24 instead of 48 splits; ring attention with 6 or 16 instead of 12 splits.
 - Reproduce with `python3 tools/http_bench.py NAME` against a server on port 8090.
 
 ## Output is not identical to solo decoding
