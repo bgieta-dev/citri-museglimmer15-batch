@@ -16,6 +16,7 @@ Total generated tokens/s across all requests, on one RX 7900 XTX (Mesa 25.2.8), 
 | 18k-token prompt, 1 request | 160 | 110 | n/a |
 | 18k-token prompt, 4 requests | 143 | 286 | 2.01x |
 | Short prompt, 8 requests | 106 | 238 | 2.25x |
+| 18k-token prompt, 8 requests | 178 | 310 | 1.74x |
 | 32k-token prompt, 8 requests | - | 332 | - |
 | Short prompt, 16 requests | 95 | 304 | 3.20x |
 | 18k-token prompt, 16 requests | 129 | 367 | 2.84x |
