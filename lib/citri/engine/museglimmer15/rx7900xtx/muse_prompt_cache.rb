@@ -172,8 +172,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @lifetime = Compute::Lifetime.new
       build, @build = @build, nil
       unless build && build.capacity == @capacity && build.share == @share_drafter
-        # An 8-lane drafter forecast costs four sessions throughput.
-        lanes = @batched ? (@resident_sessions <= 4 ? 4 : 8) : 0
+        # A wider drafter forecast costs fewer sessions throughput.
+        lanes = @batched ? (@resident_sessions <= 4 ? 4 : @resident_sessions <= 8 ? 8 : 16) : 0
         build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter, lanes: lanes)
       end
       graphs = build.body + [build.head]

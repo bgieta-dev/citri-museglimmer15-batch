@@ -242,6 +242,6 @@ if compare
   puts Quality.report(Quality.compare(*ARGV.map { |f| JSON.parse(File.read(f)) }))
 else
   %w[engine core model draft out].each { |k| abort "missing --#{k}" unless options[k.to_sym] }
-  abort '--concurrency must be between 1 and 8' unless options[:concurrency].between?(1, 8)
+  abort '--concurrency must be between 1 and 16' unless options[:concurrency].between?(1, 16)
   Quality.new(options).run
 end

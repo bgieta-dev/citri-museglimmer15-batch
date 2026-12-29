@@ -185,6 +185,17 @@ class MuseBatchTest < Minitest::Test
     assert_equal [8, 4], rig.target.layouts.first
   end
 
+  def test_sixteen_members_verify_as_one_sixteen_lane_round
+    rig = Rig.new
+    threads = nil
+    rig.gpu.synchronize do
+      threads = 16.times.map { |slot| request(rig, slot, 40+slot, 40) }
+      Timeout.timeout(30) { Thread.pass until rig.batch.instance_variable_get(:@members).size == 16 }
+    end
+    assert_equal 16.times.map { |slot| alone(slot, 40+slot, 40) }, finish(threads)
+    assert_equal [16, 4], rig.target.layouts.first
+  end
+
   def test_members_near_the_context_end_get_solo_rounds
     rig = Rig.new(capacity: 40)
     replies = finish(3.times.map { |slot| request(rig, slot, 7+slot, 20) })

@@ -12,8 +12,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
     # Rows as lanes of sessions: [lanes, rows of each] => mode.
-    LANE_MODES = {[4, 4]=>6, [2, 8]=>7, [8, 4]=>10}.freeze
-    LANE_MOVE_MODES = {[4, 4]=>8, [2, 8]=>9, [8, 4]=>11}.freeze
+    LANE_MODES = {[4, 4]=>6, [2, 8]=>7, [8, 4]=>10, [16, 4]=>12}.freeze
+    LANE_MOVE_MODES = {[4, 4]=>8, [2, 8]=>9, [8, 4]=>11, [16, 4]=>13}.freeze
     # Moves the accepted rows of a verification that branched (muse_move_rows).
     MOVE_MODE = 5
     attr_reader :tap
@@ -118,7 +118,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # what the slots do.
     def rope_position = @rope ||= alloc(1)
     def seen_rows = @seen ||= alloc(1)
-    def branch_words = @batch <= (@lanes > 4 ? 32 : 16) ? [rope_position, seen_rows] : []
+    def branch_words = @batch <= (@lanes > 8 ? 64 : @lanes > 4 ? 32 : 16) ? [rope_position, seen_rows] : []
     def moves = @moves ||= alloc(4)
     def shift_rows = @shift ||= alloc(1)
     def lane_rows = @lane_rows || 0

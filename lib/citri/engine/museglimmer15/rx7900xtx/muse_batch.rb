@@ -8,7 +8,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # tokens. Deferred drafter rows are injected before every target run,
   # hand-over and the driver's end.
   class MuseBatch
-    LAYOUTS = {2=>[2, 8], 3=>[4, 4], 4=>[4, 4], 5=>[8, 4], 6=>[8, 4], 7=>[8, 4], 8=>[8, 4]}.freeze
+    LAYOUTS = {2=>[2, 8], 3=>[4, 4], 4=>[4, 4], **(5..8).to_h { |n| [n, [8, 4]] }, **(9..16).to_h { |n| [n, [16, 4]] }}.freeze
     LANES = LAYOUTS.keys.max
     LANE_ROWS = 16
     Member = Struct.new(:slot, :decoding, :tokens)

@@ -148,7 +148,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Kernels that project every lane's rows in one dispatch, by batch width.
-    LANE_PROJECTIONS = {64 => 'muse_verify_f16_64', 128 => 'muse_verify_f16_128'}.freeze
+    LANE_PROJECTIONS = {64 => 'muse_verify_f16_64', 128 => 'muse_verify_f16_128', 256 => 'muse_verify_f16_256'}.freeze
 
     # One dispatch for all lanes where their rows lie contiguously; else one
     # muse_verify_f16 dispatch (at most sixteen tokens) per lane.
@@ -200,8 +200,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       return unless lanes?
       Compute.check(Compute.begin_extra(ctx, LANE_MODE-2))
       anchors = @lane_count.times.map { |lane| [lane_input(lane)*4, @emb*4] }
-      Compute.inputs(ctx, [*anchors, [@position*4, @batch*4], [@gather*4, @lane_count*8], [@inject_position*4, @batch*4],
-                           [@anchor*4, @lane_count*4], [@shift*4, @batch*4]])
+      # One upload takes at most 16 ranges; 16 lanes have 22.
+      [*anchors, [@position*4, @batch*4], [@gather*4, @lane_count*8], [@inject_position*4, @batch*4],
+       [@anchor*4, @lane_count*4], [@shift*4, @batch*4]].each_slice(16) { |ranges| Compute.inputs(ctx, ranges) }
       record_grids(ctx, @part_schedules.fetch(LANE_MODE).last)
       Compute.output(ctx, @output*4, (lane_output(@lane_count-1)-@output)*4+lattice_bytes)
       Compute.check(Compute.finish(ctx))
