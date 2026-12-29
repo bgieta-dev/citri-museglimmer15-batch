@@ -25,20 +25,19 @@ Total generated tokens/s across all requests, on one RX 7900 XTX (Mesa 25.2.8), 
 Re-measured 2026-12-29 after span-4 lane attention, the shared 32-column drafter head, the `[8,4]` eight-lane layout, shared 8-lane BF16 projections and the `[16,4]` sixteen-lane layout. The 18k 1-request row is not comparable: this fork's run stopped after 206 of 700 tokens. The 1-request rows are noisy (single runs, temperature 1); the 4-, 8- and 16-request rows are the batching gain. 16-request rows use `run_sessions.rb` (32k prompt, 512 tokens each, seeds 1 and 2) because the HTTP bench only drives up to 8 concurrent requests.
 
 - Conditions: `--parallel 4` (4-request rows) or `--parallel 8 --gpu-sessions 8 --context-size 131072 --disable-vision` (8-request rows), temperature 1, 700 tokens per answer, models `Plato-v2-Fast` INT4 with the `Plato-v4` DFlash drafter from [smoothovalrock](https://huggingface.co/smoothovalrock/Muse-Glimmer-1.5-30B-Plato-v2-GGUF) (check their licence). 16-request rows use a 32k or 49k prompt and 512 tokens per answer at temperature 1, seeds 1, 2 (`tools/run_sessions.rb --concurrency 16 --context 32768 --batch`).
-- 16-session quality (46 checkable tasks each): temperature 0 accuracy 0.957 (solo 0.978), temperature 1 seed 1 0.826 (solo 0.891), seed 2 0.891 (solo 0.891). 8-session quality: 0.913 / 0.804 / 0.826.
 - Short-prompt rows are the mean of two runs, 18k rows are one run. Throughput depends heavily on the text, as it does with any drafter.
 - Prompt processing is unchanged (18k tokens in 15.6 s on both).
 - Reproduce with `python3 tools/http_bench.py NAME` against a server on port 8090.
 
 ## Output is not identical to solo decoding
 
-A request decoded in a batch can produce different tokens than the same request alone, also at temperature 0: the batched kernels round differently. On 46 short tasks with checkable answers, accuracy was:
+A request decoded in a batch can produce different tokens than the same request alone, also at temperature 0: the batched kernels round differently. On 46 short tasks with checkable answers, accuracy was (4-lane = 4 sessions, 8-lane = 8 sessions, 16-lane = 16 sessions):
 
-| Setting | Alone | Batched |
-| --- | ---: | ---: |
-| Temperature 0 | 0.978 | 0.957 |
-| Temperature 1, seed 1 | 0.891 | 0.957 |
-| Temperature 1, seed 2 | 0.891 | 0.935 |
+| Setting | Alone | 4 lanes | 8 lanes | 16 lanes |
+| --- | ---: | ---: | ---: | ---: |
+| Temperature 0 | 0.978 | 0.957 | 0.913 | 0.957 |
+| Temperature 1, seed 1 | 0.891 | 0.957 | 0.804 | 0.826 |
+| Temperature 1, seed 2 | 0.891 | 0.935 | 0.826 | 0.891 |
 
 This is a small sample. It shows no large loss, not that the two are equal. Do not use batching if you need reproducible output.
 
