@@ -419,7 +419,7 @@ void block_convolution() {
     if(idx>=p.g) return;
     uint groups=p.g/p.h, group=idx/p.h;
 #ifdef PROMPT
-    uint row=token;
+    uint row=token%16;
 #else
     uint row=0;
 #endif

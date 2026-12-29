@@ -86,6 +86,8 @@ class RunSessions
   end
 end
 
+return unless __FILE__ == $PROGRAM_NAME
+
 options = {first: 0, limit: 512, temperature: 0.0, seeds: [1, 2], batch: false, stagger: 0.0}
 OptionParser.new do |o|
   o.on('--engine DIR') { |v| options[:engine] = v }

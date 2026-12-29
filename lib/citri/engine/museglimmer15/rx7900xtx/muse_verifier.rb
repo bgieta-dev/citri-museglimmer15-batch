@@ -100,35 +100,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @prompt_dispatches.insert(at+1, gate)
     end
 
-    # Each lane's attention over its session's caches, side by side, with the
-    # gate beside them.
-    def schedule_lane_attention(args, heads, merge)
-      gate = @prompt_dispatches.pop if @gates_beside_attention.key?(args.object_id)
-      q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
-      tiles, stride, total = prompt_tiles(args), prompt_partial_stride(args), kvheads*repeat
-      partial = @prompt_partials.fetch([stride, prompt_partial_slots(stride)])
-      kernel = prompt_kernel("#{ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel}_short", [1, 0])
-      groups = [tiles, total/prompt_attention_waves/2]
-      lanes = (0...@batch).step(@lane_rows).to_a
-      lanes.each do |row|
-        params = [q+row*@strides.fetch(q), k, v, partial+row*stride, pos+row, total, kvheads, tiles, 0, ring, window,
-                  shift_rows+row, @lane_rows, 0, rope_position+row, seen_rows+row]
-        @prompt_dispatches << [kernel, params.pack('L16'), groups, 1, true]
-      end
-      gate ? @prompt_dispatches << gate : @prompt_dispatches.last[4] = nil
-      lanes.each do |row|
-        at = partial+row*stride
-        @strides[at] ||= stride
-        @partial_slots[at] ||= @lane_rows
-        collect = merge.dup
-        collect[1], collect[6], collect[7] = at, tiles, 1
-        collect[11], collect[12], collect[13] = 1, pos+row+@lane_rows-1, ring
-        prompt_op(0, heads, collect, row, @lane_rows)
-        @prompt_dispatches.last[4] = true
-      end
-      @prompt_dispatches.last[4] = nil
-    end
-
     def layer_input(h, layer)
       return unless @tap_layers.include?(layer)
       raise 'multiple feature taps in one group' if @tap

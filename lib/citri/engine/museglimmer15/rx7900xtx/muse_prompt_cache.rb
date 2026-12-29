@@ -40,7 +40,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def self.build(model, draft_model, capacity, share: false, lanes: false)
       taps = draft_model ? draft_model.metadata.fetch('dflash.target_layers') : []
       body = MuseVerifierGraph.body(model, capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, split_temporaries: share, lanes: lanes)
-      drafter = MuseDrafter.new(draft_model, model, capacity, sources: body.filter_map(&:tap)) if draft_model
+      drafter = MuseDrafter.new(draft_model, model, capacity, sources: body.filter_map(&:tap), lanes: lanes) if draft_model
       Build.new(capacity, share, body, MuseVerifierGraph.head(model, capacity, lanes: lanes), drafter)
     end
 

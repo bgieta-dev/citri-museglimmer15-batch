@@ -473,6 +473,9 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         if (!wide && (width[0] < '2' || width[0] > '8' || width[1])) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
         c->profile_mode = wide ? 20 : modes[width[0] - '2'];
     }
+    // Any run mode, for the schedules no width names (lanes).
+    const char *mode = getenv("CITRI_PROFILE_MODE");
+    if (mode) c->profile_mode = atoi(mode);
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
     if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,

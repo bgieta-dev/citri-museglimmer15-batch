@@ -174,9 +174,12 @@ class DraftSlotTest < Minitest::Test
   class Graph
     def gather = 0
     def inject_position = 16
-    def position = 32
-    def shift = 48
-    def output = 64
+    def position = 200
+    def shift = 300
+    def output = 500
+    def anchor = 400
+    def lane_input(lane) = 600+lane
+    def lane_output(lane) = 500+lane
     def lattice_bytes = 4
     def state_ranges = []
     def session_shift(slot) = slot ? 100+slot : 0
@@ -186,6 +189,7 @@ class DraftSlotTest < Minitest::Test
     attr_reader :words
 
     def initialize = @words = []
+    def [](_offset, size) = "\0"*size
     def []=(offset, _size, data)
       @words[offset/4, data.bytesize/4] = data.unpack('L<*')
     end
@@ -203,10 +207,29 @@ class DraftSlotTest < Minitest::Test
 
   def running
     run = lambda do |*|
-      @shifts << [@arena.words[48], @arena.words[16]]
+      @shifts << [@arena.words[300], @arena.words[16]]
       0
     end
     ENGINE::Compute.stub(:run_chain, run) { ENGINE::Compute.stub(:write_state, nil) { yield } }
+  end
+
+  def test_one_run_takes_each_lanes_deferred_rows_and_leaves_the_others
+    embedding = Object.new
+    def embedding.gather(_ids) = yield(0)
+    def @arena.pointer(*) = 0
+    @draft.instance_variable_set(:@embedding, embedding)
+    running do
+      @draft.inject(10, 0, 1, defer: true, slot: 1)
+      @draft.inject(20, 16, 2, defer: true, slot: 2)
+      @draft.lattices([[1, 11, 5], [3, 30, 6]])
+      @shifts.clear
+      assert_equal [101, 103, 0, 0], @arena.words.values_at(300, 316, 332, 348)
+      assert_equal [1, 0, 0, 0, 0, 0, 0, 0], @arena.words[0, 8]
+      assert_equal [10, 45, 0xffffffff], @arena.words.values_at(16, 32, 48)
+      assert_equal [11, 30, 0xffffffff], @arena.words.values_at(200, 216, 232)
+      @draft.flush_all
+    end
+    assert_equal [[102, 20]], @shifts
   end
 
   def test_deferred_rows_wait_for_their_own_slot

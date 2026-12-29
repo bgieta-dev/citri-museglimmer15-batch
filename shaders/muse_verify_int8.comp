@@ -38,6 +38,10 @@
 #ifndef KSPLIT
 #define KSPLIT 8
 #endif
+// Token tiles of 16 columns; more than one reads the unpacked Q8 blocks only.
+#ifndef TOKEN_TILES
+#define TOKEN_TILES 1
+#endif
 layout(local_size_x=32*KSPLIT) in;
 layout(constant_id=1) const uint packed=0;
 layout(binding=0,std430) buffer Arena { uint w[]; };
@@ -48,7 +52,7 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 layout(binding=0,std430) readonly buffer WeightQuads { uvec4 weight_quads[]; };
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 #define GROUP 256
-shared uint reduced[KSPLIT*256];
+shared uint reduced[KSPLIT*256*TOKEN_TILES];
 shared int32_t layout_probe[256];
 
 uint weight_row(uint r,out uint base) {
@@ -80,7 +84,8 @@ void main() {
     uint row=lane%16, base;
     uint weight=weight_row(row,base), strip_row=weight%16, strip=base+weight/16*(blocks*66);
     // Lane l's factors are row l%16's; its code sums token l%16's.
-    MAT(float,gl_MatrixUseAccumulator) acc=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    MAT(float,gl_MatrixUseAccumulator) acc[TOKEN_TILES];
+    [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) acc[t]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     // Pairs of groups: lanes under 16 load group 2u's words of their row,
     // lanes 16..31 group 2u+1's, and they swap, so no load repeats; the
     // waves take alternate pairs, so that a workgroup reads eight
@@ -94,10 +99,13 @@ void main() {
             [[unroll]] for(uint m=0;m<4;m++) loaded[m][b]=q[m];
         }
         vec2 own_factors=unpackHalf2x16(private_words[strip+blocks*64+16*mine_g+strip_row]);
-        // Token l%16's code sums of group mine_g.
-        uint at=packed!=0 ? p.qx+mine_g*1152+1024+8*row : p.qx+(row*blocks+8*mine_g)*10+9, step=packed!=0 ? 1 : 10;
-        int own_total=0;
-        [[unroll]] for(uint b=0;b<8;b++) own_total+=int(w[at+step*b]);
+        // Token 16t+l%16's code sums of group mine_g.
+        int own_total[TOKEN_TILES];
+        [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) {
+            uint at=packed!=0 ? p.qx+mine_g*1152+1024+8*row : p.qx+((row+16*t)*blocks+8*mine_g)*10+9, step=packed!=0 ? 1 : 10;
+            own_total[t]=0;
+            [[unroll]] for(uint b=0;b<8;b++) own_total[t]+=int(w[at+step*b]);
+        }
         [[unroll]] for(uint h=0;h<2;h++) {
             uint g=2*pair+h;
             if(g>=groups) break;
@@ -107,65 +115,70 @@ void main() {
                 words[m][b]=half_index==h ? loaded[m][b] : other;
             }
             vec2 factors_h=half_index==h ? own_factors : vec2(subgroupShuffleXor(own_factors.x,16),subgroupShuffleXor(own_factors.y,16));
-            int total_h=half_index==h ? own_total : subgroupShuffleXor(own_total,16);
-            MAT(int8_t,gl_MatrixUseB) xb[GROUP/16];
-            [[unroll]] for(uint ks=0;ks<GROUP/16;ks++) {
-                uint k=g*GROUP+ks*16;
-                coopMatLoad(xb[ks],w,packed!=0 ? p.qx+g*1152+ks*64 : p.qx+(k/32)*10+1+(k%32)/4,packed!=0 ? 4 : blocks*10,gl_CooperativeMatrixLayoutColumnMajor);
-            }
-            MAT(int32_t,gl_MatrixUseAccumulator) sums=MAT(int32_t,gl_MatrixUseAccumulator)(0);
-            [[unroll]] for(uint ks=0;ks<GROUP/16;ks++) {
-                uint b=ks/2, m0=2*(ks%2);
-                uint x0=words[m0][b], x1=words[m0+1][b];
-                uint part[4]=uint[4](x0&0x0f0f0f0fu,(x0>>4)&0x0f0f0f0fu,x1&0x0f0f0f0fu,(x1>>4)&0x0f0f0f0fu);
-                MAT(int8_t,gl_MatrixUseA) wa;
-                [[unroll]] for(uint e=0;e<4;e++) { i8vec4 v=unpack8(int(part[e])); wa[4*e]=v.x; wa[4*e+1]=v.y; wa[4*e+2]=v.z; wa[4*e+3]=v.w; }
-                sums=coopMatMulAdd(wa,xb[ks],sums);
-            }
-            float group_total=float(total_h);
-            [[unroll]] for(uint i=0;i<8;i++) {
-                vec2 f=vec2(subgroupShuffle(factors_h.x,2*i+lane/16),subgroupShuffle(factors_h.y,2*i+lane/16));
-                acc[i]+=f.x*float(sums[i])+f.y*group_total;
+            [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) {
+                int total_h=half_index==h ? own_total[t] : subgroupShuffleXor(own_total[t],16);
+                MAT(int8_t,gl_MatrixUseB) xb[GROUP/16];
+                [[unroll]] for(uint ks=0;ks<GROUP/16;ks++) {
+                    uint k=g*GROUP+ks*16;
+                    coopMatLoad(xb[ks],w,packed!=0 ? p.qx+g*1152+ks*64 : p.qx+16*t*blocks*10+(k/32)*10+1+(k%32)/4,packed!=0 ? 4 : blocks*10,gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                MAT(int32_t,gl_MatrixUseAccumulator) sums=MAT(int32_t,gl_MatrixUseAccumulator)(0);
+                [[unroll]] for(uint ks=0;ks<GROUP/16;ks++) {
+                    uint b=ks/2, m0=2*(ks%2);
+                    uint x0=words[m0][b], x1=words[m0+1][b];
+                    uint part[4]=uint[4](x0&0x0f0f0f0fu,(x0>>4)&0x0f0f0f0fu,x1&0x0f0f0f0fu,(x1>>4)&0x0f0f0f0fu);
+                    MAT(int8_t,gl_MatrixUseA) wa;
+                    [[unroll]] for(uint e=0;e<4;e++) { i8vec4 v=unpack8(int(part[e])); wa[4*e]=v.x; wa[4*e+1]=v.y; wa[4*e+2]=v.z; wa[4*e+3]=v.w; }
+                    sums=coopMatMulAdd(wa,xb[ks],sums);
+                }
+                float group_total=float(total_h);
+                [[unroll]] for(uint i=0;i<8;i++) {
+                    vec2 f=vec2(subgroupShuffle(factors_h.x,2*i+lane/16),subgroupShuffle(factors_h.y,2*i+lane/16));
+                    acc[t][i]+=f.x*float(sums[i])+f.y*group_total;
+                }
             }
         }
     }
 
     barrier();
-    [[unroll]] for(uint i=0;i<8;i++) reduced[wave*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[i]);
+    [[unroll]] for(uint t=0;t<TOKEN_TILES;t++)
+        [[unroll]] for(uint i=0;i<8;i++) reduced[(wave*TOKEN_TILES+t)*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[t][i]);
     barrier();
     if(wave!=0) return;
 #ifndef SWIGLU
     if(p.stats!=0 && gl_WorkGroupID.x==0) for(uint i=lane;i<64*p.tokens;i+=32) w[p.stats+i]=0;
 #endif
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
-    uint c=lane%16;
-    float xs=uintBitsToFloat(w[packed!=0 ? p.qx+groups*1152+c : p.qx+c*blocks*10]);
-    float v[8];
-    [[unroll]] for(uint i=0;i<8;i++) {
-        uint r=2*i+lane/16;
-        float sum=0;
-        [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=uintBitsToFloat(reduced[u*256+r*16+c]);
-        v[i]=sum*xs+poison;
-    }
-#ifdef SWIGLU
-    float peak=0;
-    [[unroll]] for(uint i=0;i<4;i++) {
-        float gate=v[i], up=v[i+4];
-        float h=gate/(1.0+exp(-gate))*up;
-        uint out_row=gl_WorkGroupID.x*8+2*i+lane/16;
-        if(c<p.tokens) w[p.outvec+c*p.rows+out_row]=floatBitsToUint(h);
-        peak=max(peak,abs(h));
-    }
-    peak=max(peak,subgroupShuffleXor(peak,16));
-    if(lane<16 && c<p.tokens) atomicMax(w[p.stats+64*c+gl_WorkGroupID.x%64],floatBitsToUint(peak));
-#else
-    [[unroll]] for(uint i=0;i<8;i++) {
-        uint out_row=gl_WorkGroupID.x*16+2*i+lane/16;
-        if(c<p.tokens && out_row<p.rows) {
-            float x=v[i];
-            if(p.residual!=0) x+=uintBitsToFloat(w[p.residual+c*p.rows+out_row]);
-            w[p.outvec+c*p.rows+out_row]=floatBitsToUint(x);
+    [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) {
+        uint c=16*t+lane%16;
+        float xs=uintBitsToFloat(w[packed!=0 ? p.qx+groups*1152+c : p.qx+c*blocks*10]);
+        float v[8];
+        [[unroll]] for(uint i=0;i<8;i++) {
+            uint r=2*i+lane/16;
+            float sum=0;
+            [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=uintBitsToFloat(reduced[(u*TOKEN_TILES+t)*256+r*16+lane%16]);
+            v[i]=sum*xs+poison;
         }
-    }
+#ifdef SWIGLU
+        float peak=0;
+        [[unroll]] for(uint i=0;i<4;i++) {
+            float gate=v[i], up=v[i+4];
+            float h=gate/(1.0+exp(-gate))*up;
+            uint out_row=gl_WorkGroupID.x*8+2*i+lane/16;
+            if(c<p.tokens) w[p.outvec+c*p.rows+out_row]=floatBitsToUint(h);
+            peak=max(peak,abs(h));
+        }
+        peak=max(peak,subgroupShuffleXor(peak,16));
+        if(lane<16 && c<p.tokens) atomicMax(w[p.stats+64*c+gl_WorkGroupID.x%64],floatBitsToUint(peak));
+#else
+        [[unroll]] for(uint i=0;i<8;i++) {
+            uint out_row=gl_WorkGroupID.x*16+2*i+lane/16;
+            if(c<p.tokens && out_row<p.rows) {
+                float x=v[i];
+                if(p.residual!=0) x+=uintBitsToFloat(w[p.residual+c*p.rows+out_row]);
+                w[p.outvec+c*p.rows+out_row]=floatBitsToUint(x);
+            }
+        }
 #endif
+    }
 }

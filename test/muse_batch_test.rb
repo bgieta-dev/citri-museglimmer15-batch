@@ -37,6 +37,10 @@ class MuseBatchTest < Minitest::Test
 
     def rest_lattice = @rest
 
+    def lattices(requests)
+      requests.map { |slot, position, anchor| lattice(position, anchor, slot: slot) }
+    end
+
     def inject(_position, _first, _count, defer: false, slot: @slots.current)
       defer ? @pending[slot] = true : @pending.delete(slot)
     end

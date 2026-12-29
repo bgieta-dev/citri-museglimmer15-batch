@@ -332,7 +332,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @position,@input,@output = [@position,@input,@output].map(&resolve)
       relocate_extra_inputs(resolve)
       @checkpoints.transform_values!(&resolve)
-      @dispatches.each { |_,_,args| args.map!(&decode) }
+      @dispatches.each { |kernel,_,args| args.map!(&decode) unless kernel == :direct }
       @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
       relocate_extra_schedules(decode)

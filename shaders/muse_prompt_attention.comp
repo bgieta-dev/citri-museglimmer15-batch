@@ -73,9 +73,12 @@ uint cache_shift=0;
 #define FACTORS (WEIGHTS+2*WEIGHT_WORDS)
 shared uint staged[FACTORS+2*WAVES*16];
 #elif defined(REGISTER_QUERIES) && defined(FULL_CACHE)
-// All waves' queries at once, sixteen columns each.
+// All waves' queries at once, sixteen columns each. Queries need
+// WAVES*16*DIM/2 words; a K/V chunk needs VALUES+DIM*VALUE_STRIDE, more
+// on four waves (4736 > 4096), so take the larger.
 #define STAGED_QUERIES
-shared uint staged[WAVES*16*DIM/2];
+#define STAGED_WORDS (WAVES*16*DIM/2 > (VALUES+DIM*VALUE_STRIDE) ? WAVES*16*DIM/2 : (VALUES+DIM*VALUE_STRIDE))
+shared uint staged[STAGED_WORDS];
 #else
 shared uint staged[KEYS*KEY_STRIDE+DIM*VALUE_STRIDE];
 #endif
@@ -100,18 +103,28 @@ bool visible(uint slot,uint pos) {
 }
 
 #ifdef FULL_CACHE
-#if WAVES != 8
+#if WAVES != 4 && WAVES != 8
 #error a full cache takes one thread per key and group, for K and V
 #endif
 // Full caches: one thread per key and group of 32 channels, for K (the first
 // four waves) and for V. A group is an FP16 scale and offset, then eight
 // 4-bit codes per word. Unwritten slots, which no row sees, read the last one.
+// On four waves each thread serves both roles, so fetch and stage take the
+// K codes and the V codes separately.
 void fetch(uint slot0,uint kvhead,out uint raw[5]) {
     uint i=gl_LocalInvocationIndex, b=i%128;
     uint key=i<128 ? b/4 : 2*(b/8)+b%2, part=i<128 ? b%4 : (b/2)%4;
     uint at=(i<128 ? p.k : p.v)+cache_shift+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
     [[unroll]] for(uint j=0;j<5;j++) raw[j]=w[at+j];
 }
+#if WAVES == 4
+void fetch(uint slot0,uint kvhead,bool kv,out uint raw[5]) {
+    uint b=gl_LocalInvocationIndex;
+    uint key=kv ? 2*(b/8)+b%2 : b/4, part=kv ? (b/2)%4 : b%4;
+    uint at=(kv ? p.v : p.k)+cache_shift+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
+    [[unroll]] for(uint j=0;j<5;j++) raw[j]=w[at+j];
+}
+#endif
 // K's threads write sixteen words. V^T holds each channel's pair of keys as
 // one word: the pair's two threads swap halves and write sixteen channels each.
 void stage(uint raw[5],uint values_at) {
@@ -137,6 +150,34 @@ void stage(uint raw[5],uint values_at) {
         }
     }
 }
+#if WAVES == 4
+// All four subgroups write both K and V. K uses the first codes, V the
+// second; each decodes the same way as stage's single role.
+void stage(uint rawK[5],uint rawV[5],uint values_at) {
+    uint b=gl_LocalInvocationIndex;
+    f16vec2 x[16], y[16];
+    vec2 kf=unpackHalf2x16(rawK[0]), vf=unpackHalf2x16(rawV[0]);
+    [[unroll]] for(uint g=0;g<4;g++) {
+        uint ke=rawK[1+g]&0x0f0f0f0fu, ko=(rawK[1+g]>>4)&0x0f0f0f0fu;
+        uint ve=rawV[1+g]&0x0f0f0f0fu, vo=(rawV[1+g]>>4)&0x0f0f0f0fu;
+        [[unroll]] for(uint j=0;j<4;j++) {
+            x[4*g+j]=f16vec2((float((ke>>(8*j))&255u)+kf.y)*kf.x,(float((ko>>(8*j))&255u)+kf.y)*kf.x);
+            y[4*g+j]=f16vec2((float((ve>>(8*j))&255u)+vf.y)*vf.x,(float((vo>>(8*j))&255u)+vf.y)*vf.x);
+        }
+    }
+    uint at=(b/4)*KEY_STRIDE+(b%4)*16;
+    [[unroll]] for(uint j=0;j<16;j++) staged[at+j]=packFloat2x16(x[j]);
+    uint second=b%2;
+    at=values_at+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
+    [[unroll]] for(uint j=0;j<8;j++) {
+        uint low=packFloat2x16(y[j]), high=packFloat2x16(y[8+j]);
+        uint own=second==0 ? low : high, other=subgroupShuffleXor(second==0 ? high : low,1);
+        uint a=second==0 ? own : other, c=second==0 ? other : own;
+        staged[at+2*j*VALUE_STRIDE]=(a&0xffffu)|(c<<16);
+        staged[at+(2*j+1)*VALUE_STRIDE]=(a>>16)|(c&0xffff0000u);
+    }
+}
+#endif
 #endif
 
 // Sliding-window rings already hold FP16 in tile order: a key's channels
@@ -167,10 +208,15 @@ void copy_ring(uint slot0,uint kvhead) {
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
 #ifdef REGISTER_QUERIES
-    // Batches of up to eight tokens (verification windows): a wave's sixteen
-    // columns are two query heads of eight tokens each, so that no column
-    // repeats a token; the workgroup covers twice the heads.
-    uint span=p.batch<=8 ? 8u : 16u, pair=16u/span;
+    // A lane of four tokens (verification lanes) packs four query heads of
+    // four tokens each; batches of up to eight tokens (verification
+    // windows) pack two query heads of eight tokens each; so that no column
+    // repeats a token; the workgroup covers as many heads as the span.
+#ifdef FULL_CACHE
+    const uint span=p.batch<=4 ? 4u : 8u, pair=16u/span;
+#else
+    uint span=p.batch<=4 ? 4u : p.batch<=8 ? 8u : 16u, pair=16u/span;
+#endif
 #else
     const uint span=16u, pair=1u;
 #endif
@@ -392,8 +438,14 @@ void main() {
     [[unroll]] for(uint d=0;d<8;d++) acc[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
 #ifdef FULL_CACHE
     // Each chunk's codes load beside the matrices of the chunk before it.
+#if WAVES == 4
+    uint codesK[5], codesV[5];
+    fetch(begin,kvhead,false,codesK);
+    fetch(begin,kvhead,true,codesV);
+#else
     uint codes[5];
     fetch(begin,kvhead,codes);
+#endif
 #endif
     for(uint chunk=begin;chunk<end;chunk+=KEYS) {
         // Skip ring chunks outside every row's window. Rows see positions
@@ -413,8 +465,14 @@ void main() {
         }
         barrier();
 #ifdef FULL_CACHE
+#if WAVES == 4
+        stage(codesK,codesV,VALUES);
+        fetch(chunk+KEYS,kvhead,false,codesK);
+        fetch(chunk+KEYS,kvhead,true,codesV);
+#else
         stage(codes,VALUES);
         fetch(chunk+KEYS,kvhead,codes);
+#endif
 #else
         copy_ring(chunk,kvhead);
 #endif

@@ -106,6 +106,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       result
     end
 
+    # A position that marks a lane without a session.
+    IDLE = 0xffffffff
+
+    # lattice for up to four sessions in one run: requests are [slot, pos,
+    # anchor], and the result holds their lattice rows in that order.
+    def lattices(requests)
+      lanes, block = MuseDrafter::LANES, MuseDrafter::BLOCK
+      raise ArgumentError, 'more lanes than the drafter has' if requests.size > lanes
+      positions = Array.new(lanes*block, IDLE)
+      injected = Array.new(lanes*block, IDLE)
+      gather = Array.new(2*lanes, 0)
+      shift = Array.new(lanes*block, 0)
+      anchors = Array.new(lanes, 0)
+      requests.each_with_index do |(slot, pos, anchor), lane|
+        position, first, count = @pending[slot] || [pos+block-1, 0, 0]
+        at = lane*block
+        positions[at, block] = (pos...pos+block).to_a
+        injected[at, block] = injected_positions(position, count)
+        gather[2*lane, 2] = [count, first]
+        shift[at, block] = [@graph.session_shift(slot)]*block
+        anchors[lane] = anchor
+        @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.lane_input(lane)*4, bytes) }
+      end
+      [[@graph.position, positions], [@graph.inject_position, injected], [@graph.gather, gather],
+       [@graph.shift, shift], [@graph.anchor, anchors]].each do |at, words|
+        @arena[at*4, 4*words.size] = words.pack('L<*')
+      end
+      run(MuseDrafter::LANE_MODE, :run)
+      requests.each { |slot, _, _| @pending.delete(slot) }
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      results = requests.each_index.map { |lane| @arena[@graph.lane_output(lane)*4, @graph.lattice_bytes] }
+      @seconds[:read] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+      results
+    end
+
     # The lattice rows of the block's other proposals, after lattice.
     def rest_lattice
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -118,27 +153,35 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # GPU times of the last run, by kernel.
     def times = @graph.prompt_times(@ctx)
 
+    def lane_times = @graph.lane_times(@ctx)
+
     private
 
     def forecast(rows, pos, anchor, mode = 1, slot:)
       position, first, count = rows || [pos+MuseDrafter::BLOCK-1, 0, 0]
-      # Without rows, row 0 writes into a block slot the forecast overwrites.
-      # Rows past the count repeat the last position, which writes no K/V.
-      injected = (position...position+[count, 1].max).to_a
-      injected += [injected.last]*(MuseDrafter::BLOCK-injected.size)
       @arena[@graph.shift*4, 4*MuseDrafter::BLOCK] = [@graph.session_shift(slot)].pack('L<')*MuseDrafter::BLOCK
       @arena[@graph.gather*4, 8] = [count, first].pack('L<2')
-      @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
+      @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected_positions(position, count).pack('L<*')
       @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
       if mode == 1
         @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.input*4, bytes) }
         @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
       end
+      run(mode, mode == 1 ? :run : :inject)
+    end
+
+    # Without rows, row 0 writes into a block slot the forecast overwrites.
+    # Rows past the count repeat the last position, which writes no K/V.
+    def injected_positions(position, count)
+      injected = (position...position+[count, 1].max).to_a
+      injected + [injected.last]*(MuseDrafter::BLOCK-injected.size)
+    end
+
+    def run(mode, key)
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       Compute.check(Compute.run_chain([@ctx], 1, mode, true))
-      key = mode == 1 ? :run : :inject
       @seconds[key] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
-      @seconds[mode == 1 ? :runs : :injections] += 1
+      @seconds[key == :run ? :runs : :injections] += 1
     end
   end
 

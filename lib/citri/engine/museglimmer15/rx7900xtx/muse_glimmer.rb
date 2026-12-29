@@ -95,7 +95,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_int8_64 muse_verify_swiglu muse_verify_swiglu_64 muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -189,7 +189,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_int8_64 muse_verify_int8_head muse_verify_swiglu muse_verify_swiglu_64 muse_verify_f16 muse_prompt_attention muse_prompt_attention4     muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short muse_prompt_attention_full4_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -386,6 +386,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows = args[9]
       params = args.dup
       params[12] = @batch
+      # Sixty-four token columns (the drafter's lanes).
+      wide = '_64' if @batch > 16
       strips = first == STRIP_FORMAT
       packed = @packed.fetch(args[1], 0)
       # Verification widths: muse_rows (muse_verify_rows for the other
@@ -402,7 +404,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           @prompt_dispatches << [prompt_kernel(rows_kernel, [first, packed]), params.pack('L16'), rows_groups, 1]
           return
         end
-        @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, packed]), params.pack('L16'), rows/16, 1]
+        @prompt_dispatches << [prompt_kernel("muse_verify_int8#{wide}", [first, packed]), params.pack('L16'), rows/16, 1]
         return
       end
       sequence = prompt_operations
@@ -416,7 +418,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # clears it for the next layer.
       peaks = @verify_peaks.fetch(rows)
       params[10] = peaks
-      @prompt_dispatches << [prompt_kernel(rows_kernel || 'muse_verify_swiglu', [first, packed]), params.pack('L16'), rows_kernel ? rows_groups : rows/8, 1]
+      @prompt_dispatches << [prompt_kernel(rows_kernel || "muse_verify_swiglu#{wide}", [first, packed]), params.pack('L16'), rows_kernel ? rows_groups : rows/8, 1]
       @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
     end
 
@@ -493,12 +495,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # leave room for fewer prompt rows per pass.
     FULL_SPLITS = 32
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
+    # The rows of a schedule that splits its cache among many workgroups.
+    def short_rows = @batch
     def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention? &&
                                 (@capacity + FULL_SPLIT - 1) / FULL_SPLIT > FULL_SPLITS
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
       short = args[10].zero? ? SHORT_FULL_SPLITS : SHORT_SPLITS
-      return ((positions + short - 1) / short + 31) / 32 * 32 if @batch <= 16
+      return ((positions + short - 1) / short + 31) / 32 * 32 if short_rows <= 16
       return args[10] unless args[10].zero?
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end
@@ -555,6 +559,46 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           end
         end
       end
+    end
+
+    # Each lane's attention over its session's caches, side by side, with the
+    # gate beside them.
+    def schedule_lane_attention(args, heads, merge)
+      gate = @prompt_dispatches.pop if @gates_beside_attention&.key?(args.object_id)
+      q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
+      width = lane_rows
+      tiles, stride, total = prompt_tiles(args), prompt_partial_stride(args), kvheads*repeat
+      partial = @prompt_partials.fetch([stride, prompt_partial_slots(stride)])
+      # Full-cache lanes of four tokens stage K and V on four waves each,
+      # like ring lanes of four: span 4, 16 query heads per workgroup.
+      # Full caches of eight keep one KV head over eight waves, span 8.
+      if ring.zero?
+        span, waves = width <= 4 ? [4, 4] : [8, 8]
+        shader = width <= 4 ? 'muse_prompt_attention_full4_short' : 'muse_prompt_attention_full_short'
+      else
+        span, waves = width <= 4 ? [4, 4] : width <= 8 ? [8, prompt_attention_waves] : [16, prompt_attention_waves]
+        shader = width <= 4 ? 'muse_prompt_attention4_short' : "#{prompt_attention_kernel}_short"
+      end
+      kernel = prompt_kernel(shader, [1, 0])
+      groups = [tiles, total/(waves*(16/span))]
+      lanes = (0...@batch).step(width).to_a
+      lanes.each do |row|
+        params = [q+row*@strides.fetch(q), k, v, partial+row*stride, pos+row, total, kvheads, tiles, 0, ring, window,
+                  shift_rows+row, width, noncausal? ? 1 : 0, *branch_words.map { |word| word+row }]
+        @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), groups, 1, true]
+      end
+      gate ? @prompt_dispatches << gate : @prompt_dispatches.last[4] = nil
+      lanes.each do |row|
+        at = partial+row*stride
+        @strides[at] ||= stride
+        @partial_slots[at] ||= width
+        collect = merge.dup
+        collect[1], collect[6], collect[7] = at, tiles, 1
+        collect[11], collect[12], collect[13] = 1, pos+row+width-1, ring
+        prompt_op(0, heads, collect, row, width)
+        @prompt_dispatches.last[4] = true
+      end
+      @prompt_dispatches.last[4] = nil
     end
 
     # Each prompt token reads its own cache prefix in tiles of PROMPT_TILE

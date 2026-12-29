@@ -1,0 +1,9 @@
+#version 460
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint qx,dst,blocks; } p;
+void main() {
+    uint c=gl_WorkGroupID.x, l=c/8, i=c%8, stride=p.blocks*10;
+    uint src=p.qx+(l*16+1+i)*stride, dst=p.dst+c*stride;
+    for(uint j=gl_LocalInvocationIndex;j<stride;j+=256) w[dst+j]=w[src+j];
+}

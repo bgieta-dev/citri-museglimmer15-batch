@@ -25,11 +25,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # scores the other eight, for a verification of sixteen rows.
     PROPOSALS = 7
     REST = BLOCK-1-PROPOSALS
+    # Sessions that one forecast serves, as blocks of sixteen rows.
+    LANES = 4
     attr_reader :gather, :inject_position, :anchor, :shift, :taps, :mask, :sources
 
     # sources: the word offsets of the five target taps (in tap order) in
-    # the arenas bound at bindings 1 to 5.
-    def initialize(draft, target, capacity, sources:)
+    # the arenas bound at bindings 1 to 5. lanes: also record LANE_MODE.
+    def initialize(draft, target, capacity, sources:, lanes: false)
       meta = draft.metadata
       expected = { 'block_count' => LAYERS, 'block_size' => BLOCK, 'attention.causal' => 0, 'conv_kernel_size' => 2,
                    'selector_rank' => RANK, 'selector_top_k' => CANDIDATES, 'attention.key_length' => 128,
@@ -46,10 +48,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @taps = meta.fetch('dflash.target_layers')
       @mask = meta.fetch('tokenizer.ggml.mask_token_id')
       @vocab = target.tensors.fetch('output.weight').dims.last
-      super(draft, 0...LAYERS, capacity, batch: BLOCK)
+      super(draft, 0...LAYERS, capacity, batch: lanes ? BLOCK*LANES : BLOCK)
     end
 
+    def lanes? = @batch > BLOCK
+    # A lane's anchor row in the input, and its lattice in the output.
+    def lane_input(lane) = @input + lane*BLOCK*@emb
+    def lane_output(lane) = @output + lane*(BLOCK-1)*LATTICE_WORDS
     def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
+
+    def lane_times(ctx) = prompt_times(ctx, *@part_schedules.fetch(LANE_MODE))
     def rest_bytes = REST*LATTICE_WORDS*4
     def window = meta('attention.sliding_window')
 
@@ -63,12 +71,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     INJECT_MODE = 2
     # The mode that scores the REST proposals of the forecast just run.
     REST_MODE = 3
+    # The mode that forecasts every lane's block in one run.
+    LANE_MODE = 4
 
     private
 
-    # Prompt schedules: the forecast, and the injection's ops and the other
-    # proposals' alone.
+    # Prompt schedules: the forecast, the injection's ops and the other
+    # proposals' alone, and the forecast of all lanes.
     def build_prompt_schedule
+      widest = @batch
+      @batch = BLOCK
       @part = :forecast
       super
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
@@ -76,6 +88,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @part = part
         super()
         [@prompt_base, @prompt_params, @prompt_dispatches]
+      end
+      @batch = widest
+      if lanes?
+        @part = :lanes
+        super
+        @part_schedules[LANE_MODE] = [@prompt_base, @prompt_params, @prompt_dispatches]
       end
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
@@ -90,8 +108,63 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       case @part
       when :inject then ops.first(last+1)
       when :rest then ops.drop(rest)
+      when :lanes then ops.first(rest).flat_map { |op| lane_copies(op) }
       else ops.first(rest)
       end
+    end
+
+    # A dispatch of one block's rows, once for each lane beside the others.
+    def lane_copies(op)
+      kernel, _, args = op
+      strides = kernel == :direct && @lane_strides[args.object_id]
+      return [op] unless strides
+      shader, params, groups, rows = args
+      words = params.unpack('L16')
+      (0...LANES).map do |lane|
+        packed = words.map.with_index { |word, i| word.zero? ? 0 : word + lane*strides.fetch(i, 0) }.pack('L16')
+        [:direct, nil, [shader, packed, groups, rows, lane < LANES-1]]
+      end
+    end
+
+    # A direct dispatch serves one block, whose lanes' words lie apart by
+    # strides (parameter index => words).
+    def direct_variant(kernel, formats, params, groups, rows, strides)
+      @dispatches << [:direct, nil, [[kernel, formats], params.pack('L*').ljust(64, "\0"), groups, rows]]
+      (@lane_strides ||= {})[@dispatches.last[2].object_id] = strides
+    end
+
+    def direct(kernel, params, groups, rows, strides) = direct_variant(kernel, nil, params, groups, rows, strides)
+
+    # The matrix shaders below read more than sixteen tokens only on the
+    # paths of the sixteen-row block, except muse_verify_int8_64.
+    def projection_route(first, second, args)
+      return super if @batch <= BLOCK
+      widest, @batch = @batch, BLOCK
+      begin
+        super
+      ensure
+        @batch = widest
+      end
+    end
+
+    # muse_verify_f16 reads at most sixteen tokens: one dispatch per lane.
+    def schedule_projection(kernel, groups, args)
+      formats = @variants.key(kernel)
+      return super unless @batch > BLOCK && projection_route(*formats, args) == :verify_f16
+      LANES.times do |lane|
+        params = args.dup
+        params[0] += lane*BLOCK*@strides.fetch(args[0])
+        params[2] += lane*BLOCK*@strides.fetch(args[2])
+        params[12] = BLOCK
+        @prompt_dispatches << [prompt_kernel('muse_verify_f16', [formats.first, 0]), params.pack('L16'), args[9]/16, 1, lane < LANES-1]
+      end
+    end
+
+    def short_rows = BLOCK
+    def prompt_partial_slots(stride) = @batch > BLOCK ? @batch : super
+
+    def schedule_prompt_attention(groups, args, heads, merge)
+      @batch > BLOCK ? schedule_lane_attention(args, heads, merge) : super
     end
 
     def relocate_extra_schedules(resolve)
@@ -113,6 +186,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       record_grids(ctx, @part_schedules.fetch(REST_MODE).last)
       Compute.output(ctx, @output*4+lattice_bytes, rest_bytes)
       Compute.check(Compute.finish(ctx))
+      return unless lanes?
+      Compute.check(Compute.begin_extra(ctx, LANE_MODE-2))
+      anchors = LANES.times.map { |lane| [lane_input(lane)*4, @emb*4] }
+      Compute.inputs(ctx, [*anchors, [@position*4, @batch*4], [@gather*4, LANES*8], [@inject_position*4, @batch*4],
+                           [@anchor*4, LANES*4], [@shift*4, @batch*4]])
+      record_grids(ctx, @part_schedules.fetch(LANE_MODE).last)
+      Compute.output(ctx, @output*4, (lane_output(LANES-1)-@output)*4+lattice_bytes)
+      Compute.check(Compute.finish(ctx))
+    end
+
+    def relocate_extra_inputs(resolve)
+      super
+      @gather, @inject_position, @anchor, @shift = [@gather, @inject_position, @anchor, @shift].map(&resolve)
     end
 
     def meta(key) = @model.metadata.fetch("dflash.#{key}")
@@ -169,7 +255,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ensure
         rows.close
       end
-      arena[(@input+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
+      (lanes? ? LANES : 1).times do |lane|
+        arena[(lane_input(lane)+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
+      end
       @part_schedules.each_value { |base, params, _| arena[base*4, params.bytesize] = params }
       offset, t, = @head
       File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
@@ -234,7 +322,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @anchor = alloc(1)
       @layer = nil
       features = alloc(LAYERS*@emb)
-      direct('muse_features', [@gather, features, @emb, *@sources], [(@emb+127)/128, LAYERS], BLOCK)
+      direct('muse_features', [@gather, features, @emb, *@sources], [(@emb+127)/128, LAYERS], BLOCK,
+             {0 => 2, 1 => BLOCK*LAYERS*@emb})
       g = input_norm(matrix('fc', features), nil, 'enc.output_norm').last
       # All layers' projections read the same input and run together.
       entries = LAYERS.times.map do |layer|
@@ -249,7 +338,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def norm(x, name, dim, heads = 1)
       raise ArgumentError, "unsupported norm width #{dim}" unless heads == 1 && dim == @emb && (dim % 64).zero? && dim <= 8192
       out = alloc(dim)
-      direct('muse_norm', [x, weight(name + '.weight').first, out, dim, @eps], 1, BLOCK)
+      direct('muse_norm', [x, weight(name + '.weight').first, out, dim, @eps], 1, BLOCK,
+             {0 => BLOCK*@emb, 2 => BLOCK*@emb})
       out
     end
 
@@ -297,12 +387,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       layer == LAYERS-1 ? lattice(out) : out
     end
 
-    def direct(kernel, params, groups, rows) = direct_variant(kernel, nil, params, groups, rows)
-
-    def direct_variant(kernel, formats, params, groups, rows)
-      @dispatches << [:direct, nil, [[kernel, formats], params.pack('L*').ljust(64, "\0"), groups, rows]]
-    end
-
     # Top-16 candidates of the proposal rows (block rows 1 to 15) and their
     # transition scores, the first PROPOSALS and the REST as separate ops.
     def lattice(x)
@@ -312,31 +396,47 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       gate = matrix('selector_hidden', norm(x, 'output_norm', @emb))
       offset, t, = weight('output.weight')
       cols, = t.dims
-      logits = reserve(8*@vocab)
+      lanes = lanes? ? LANES : 1
+      logits = reserve(8*@vocab*lanes)
+      blocks = cols/32
+      wide = lanes? && strips?(t)
+      if wide
+        gather = reserve(32*blocks*10)
+        direct('muse_gather_q8', [@quantized.fetch(y), gather, blocks], 32, 1, nil)
+        direct_variant('muse_verify_int8_head', [projection_format(t), 0],
+                       [0, gather, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 32],
+                       @vocab/16, 1, nil)
+      end
       tables = %w[selector_predecessor selector_successor].map { |name| @model.tensors.fetch(name + '.weight') }
       tables.each { |table| raise ArgumentError, "#{table.name} of #{@model.path} must be BF16, not #{table.type}" unless table.type == 'BF16' }
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       result = alloc(@emb)
       before = 0
       [[0, PROPOSALS], [PROPOSALS, REST]].each do |first, rows|
-        # One kernel reads the head once for up to eight rows, as
-        # verification does.
-        params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
-        kernel, group_rows = strips?(t) ? ['muse_rows8', 32] : ['muse_verify_rows8', 8]
-        direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1)
-        @rest_first = @dispatches.last if first.positive?
-        lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
+        unless wide && first.zero?
+          # One kernel reads the head once for up to eight rows, as
+          # verification does.
+          params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
+          kernel, group_rows = strips?(t) ? ['muse_rows8', 32] : ['muse_verify_rows8', 8]
+          direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1,
+                         {1 => BLOCK*10*cols/32, 2 => 8*@vocab})
+          @rest_first = @dispatches.last if first.positive?
+        end
+        list_words = rows*((@vocab+255)/256)*CANDIDATES*2
+        lists = Array.new(2) { reserve(list_words*lanes) }
         input, count, pass = logits, @vocab, 0
         loop do
           groups = (count+255)/256
           out = lists[pass%2]
-          direct('dflash2_top16', [input, out, count, pass.zero? ? 0 : 1], groups, rows)
+          direct('dflash2_top16', [input, out, count, pass.zero? ? 0 : 1], groups, rows,
+                 {0 => pass.zero? ? 8*@vocab : list_words, 1 => list_words})
           input = out
           break if groups == 1
           count, pass = groups*CANDIDATES, pass+1
         end
         direct('muse_selector', [input, result+first*LATTICE_WORDS, @predecessor, @successor, gate, @anchor, first, before],
-               CANDIDATES*CANDIDATES, rows)
+               CANDIDATES*CANDIDATES, rows,
+               {0 => list_words, 1 => (BLOCK-1)*LATTICE_WORDS, 4 => BLOCK*RANK, 5 => 1})
         before = input + (rows-1)*2*CANDIDATES
       end
       result

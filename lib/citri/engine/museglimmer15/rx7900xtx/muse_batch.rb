@@ -12,9 +12,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     LANES = LAYOUTS.keys.max
     LANE_ROWS = 16
     Member = Struct.new(:slot, :decoding, :tokens)
-    SlotDrafter = Struct.new(:drafter, :slot) do
-      def lattice(position, anchor) = drafter.lattice(position, anchor, slot: slot)
-      def rest_lattice = drafter.rest_lattice
+    # A lane's block, which the drafter's run for all lanes has made. Lanes
+    # verify at most eight rows, so none asks for the other proposals.
+    Forecast = Struct.new(:block) do
+      def lattice(_position, _anchor) = block
     end
 
     # drive: as Citri::PromptCache#drive_generation. release: drops the device
@@ -128,9 +129,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def lane_round(group)
       layout = LAYOUTS.fetch(group.size)
       width = layout.last
-      lanes = group.map do |m|
-        position = @target.position(slot: m.slot)
-        ids, parents = m.decoding.propose(SlotDrafter.new(@drafter, m.slot), position, width)
+      positions = group.map { |m| @target.position(slot: m.slot) }
+      blocks = @drafter.lattices(group.zip(positions).map { |m, position| [m.slot, position, m.decoding.anchor] })
+      lanes = group.zip(positions, blocks).map do |m, position, block|
+        ids, parents = m.decoding.propose(Forecast.new(block), position, width)
         MuseVerifier::Lane.new(m.slot, [m.decoding.anchor]+ids, parents, position)
       end
       @drafter.flush_all
