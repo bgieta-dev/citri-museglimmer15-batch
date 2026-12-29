@@ -17,12 +17,12 @@ Total generated tokens/s across all requests, on one RX 7900 XTX (Mesa 25.2.8), 
 | 18k-token prompt, 4 requests | 143 | 286 | 2.01x |
 | Short prompt, 8 requests | 106 | 238 | 2.25x |
 | 18k-token prompt, 8 requests | 178 | 310 | 1.74x |
-| Short prompt, 16 requests | 95 | 235 | 2.47x |
+| Short prompt, 16 requests | 95 | 304 | 3.20x |
 | 18k-token prompt, 16 requests | 129 | 301 | 2.33x |
 | 32k-token prompt, 16 requests | 134 | 389 | 2.91x |
 | 49k-token prompt, 16 requests | — | 265 | — |
 
-Re-measured 2026-12-29 after span-4 lane attention, the shared 32-column drafter head, the `[8,4]` eight-lane layout, shared 8-lane BF16 projections, the `[16,4]` sixteen-lane layout and splitting the 256-token verify projections into two 128-token dispatches (32k row; the 18k, 49k and short 16-request rows predate the split). The 18k 1-request row is not comparable: this fork's run stopped after 206 of 700 tokens. The 1-request rows are noisy (single runs, temperature 1); the 4-, 8- and 16-request rows are the batching gain. 16-request rows use `run_sessions.rb` (32k prompt, 512 tokens each, seeds 1 and 2) because the HTTP bench only drives up to 8 concurrent requests.
+Re-measured 2026-12-29 after span-4 lane attention, the shared 32-column drafter head, the `[8,4]` eight-lane layout, shared 8-lane BF16 projections, the `[16,4]` sixteen-lane layout and splitting the 256-token verify projections into two 128-token dispatches (32k and short 16-request rows; the 18k and 49k rows predate the split). The 18k 1-request row is not comparable: this fork's run stopped after 206 of 700 tokens. The 1-request rows are noisy (single runs, temperature 1); the 4-, 8- and 16-request rows are the batching gain. 16-request rows use `run_sessions.rb` (32k prompt, 512 tokens each, seeds 1 and 2) because the HTTP bench only drives up to 8 concurrent requests.
 
 - Conditions: `--parallel 4` (4-request rows) or `--parallel 8 --gpu-sessions 8 --context-size 131072 --disable-vision` (8-request rows), temperature 1, 700 tokens per answer, models `Plato-v2-Fast` INT4 with the `Plato-v4` DFlash drafter from [smoothovalrock](https://huggingface.co/smoothovalrock/Muse-Glimmer-1.5-30B-Plato-v2-GGUF) (check their licence). 16-request rows use a 32k or 49k prompt and 512 tokens per answer at temperature 1, seeds 1, 2 (`tools/run_sessions.rb --concurrency 16 --context 32768 --batch`).
 - Short-prompt rows are the mean of two runs, 18k rows are one run. Throughput depends heavily on the text, as it does with any drafter.
