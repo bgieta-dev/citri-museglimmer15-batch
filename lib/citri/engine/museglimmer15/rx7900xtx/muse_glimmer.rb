@@ -402,13 +402,33 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # selects muse_verify_int8 throughout.
       rows_kernel = rows_tokens && "#{strips ? 'muse_rows' : 'muse_verify_rows'}#{'_swiglu' unless second.zero?}#{rows_tokens}"
       rows_groups = rows/(strips ? 32 : 8)
+      # Two 128-token dispatches beat one 256-token one: the 16-tile kernel
+      # runs at a third of the int8 rate.
+      split_tokens = @batch > 128 && packed.zero? && ENV['CITRI_MUSE_SPLIT_TOKENS'] != '0'
+      wide = '_128' if split_tokens
+      emit = lambda do |kernel, params_h, groups|
+        if split_tokens
+          blocks = args[3]/32
+          2.times do |half|
+            p = params_h.dup
+            p[1] += half*128*blocks*10
+            p[2] += half*128*rows
+            p[6] += half*128*rows unless p[6].zero?
+            p[10] += half*128*64 unless p[10].zero?
+            p[12] = 128
+            @prompt_dispatches << [prompt_kernel(kernel, [first, packed]), p.pack('L16'), groups, 1]
+          end
+        else
+          @prompt_dispatches << [prompt_kernel(kernel, [first, packed]), params_h.pack('L16'), groups, 1]
+        end
+      end
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
         if rows_kernel
           @prompt_dispatches << [prompt_kernel(rows_kernel, [first, packed]), params.pack('L16'), rows_groups, 1]
           return
         end
-        @prompt_dispatches << [prompt_kernel("muse_verify_int8#{wide}", [first, packed]), params.pack('L16'), rows/16, 1]
+        emit.call("muse_verify_int8#{wide}", params, rows/16)
         return
       end
       sequence = prompt_operations
@@ -422,7 +442,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # clears it for the next layer.
       peaks = @verify_peaks.fetch(rows)
       params[10] = peaks
-      @prompt_dispatches << [prompt_kernel(rows_kernel || "muse_verify_swiglu#{wide}", [first, packed]), params.pack('L16'), rows_kernel ? rows_groups : rows/8, 1]
+      if rows_kernel
+        @prompt_dispatches << [prompt_kernel(rows_kernel, [first, packed]), params.pack('L16'), rows_groups, 1]
+      else
+        emit.call("muse_verify_swiglu#{wide}", params, rows/8)
+      end
       @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
     end
 
