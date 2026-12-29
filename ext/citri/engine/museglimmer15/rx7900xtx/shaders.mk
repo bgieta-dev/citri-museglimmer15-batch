@@ -179,7 +179,7 @@ build/muse_verify_swiglu_128.spv: shaders/muse_verify_int8.comp shaders/private_
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_verify_int8_64.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DTOKEN_TILES=4 -O $< -o $@.strict
+	glslc --target-env=vulkan1.3 -DTOKEN_TILES=4 -DKSPLIT=4 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_verify_int8_head.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
@@ -190,7 +190,7 @@ build/muse_gather_q8.spv: shaders/muse_gather_q8.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/muse_verify_swiglu_64.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKEN_TILES=4 -O $< -o $@.strict
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKEN_TILES=4 -DKSPLIT=4 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_verify_rows2.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
