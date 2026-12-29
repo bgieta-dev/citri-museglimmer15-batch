@@ -147,10 +147,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    # muse_verify_f16 reads at most sixteen tokens: one dispatch per lane.
+    # Kernels that project every lane's rows in one dispatch, by batch width.
+    LANE_PROJECTIONS = {64 => 'muse_verify_f16_64', 128 => 'muse_verify_f16_128'}.freeze
+
+    # One dispatch for all lanes where their rows lie contiguously; else one
+    # muse_verify_f16 dispatch (at most sixteen tokens) per lane.
     def schedule_projection(kernel, groups, args)
       formats = @variants.key(kernel)
       return super unless @batch > BLOCK && projection_route(*formats, args) == :verify_f16
+      name = LANE_PROJECTIONS[@batch]
+      if name && @strides[args[0]] == args[3] && @strides[args[2]] == args[9]
+        params = args.dup
+        params[12] = @batch
+        @prompt_dispatches << [prompt_kernel(name, [formats.first, 0]), params.pack('L16'), args[9]/16, 1]
+        return
+      end
       @lane_count.times do |lane|
         params = args.dup
         params[0] += lane*BLOCK*@strides.fetch(args[0])

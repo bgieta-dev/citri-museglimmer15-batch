@@ -4,6 +4,7 @@ require 'json'
 require 'rbconfig'
 require 'tempfile'
 
+LANES = Integer(ENV.fetch('LANE_CHECK_LANES', 4))
 CAPACITY = 262_144
 ROUNDS = 200
 CONTEXTS = [2000, 9000, 30_000, 100_000].freeze
@@ -42,7 +43,7 @@ def open_target(target_path, draft_path, slots: nil, lanes: 0)
   model = ENGINE::GGUF.new(target_path)
   draft = ENGINE::GGUF.new(draft_path)
   vocab = ENGINE::Vocab.open(target_path)
-  build = ENGINE::MusePromptCache.build(model, draft, CAPACITY, lanes: lanes)
+  build = lanes.positive? ? ENGINE::MusePromptCache.build(model, draft, CAPACITY, lanes: lanes) : ENGINE::MusePromptCache.build(model, draft, CAPACITY)
   graphs = build.body + [build.head]
   session_slots = ENGINE::SessionSlots.new(graphs + [build.drafter], slots, aliases: true) if slots
   lifetime = ENGINE::Compute::Lifetime.new
@@ -146,7 +147,7 @@ def alone_vs_mixed(verifier, drafter, slots, pool)
   CONTEXTS.each_with_index { |size, slot| fill(verifier, drafter, slots, slot, context_ids(pool, size)) }
   saved = (0...4).map { |slot| [verifier.position(slot: slot), verifier.snapshot(slot: slot)] }
   restore = ->(members) { members.each { |slot| verifier.rewind(*saved[slot], slot: slot) } }
-  ENGINE::MuseVerifierGraph::LANE_MODES.keys.all? do |layout|
+  ENGINE::MuseVerifierGraph.lane_layouts(LANES).all? do |layout|
     alone = (0...4).to_h do |slot|
       restore.([slot])
       [slot, lane_rounds(verifier, pool, [slot], layout)[slot]]
@@ -162,7 +163,7 @@ end
 def positions_and_slots(verifier, drafter, slots, pool)
   4.times { |slot| fill(verifier, drafter, slots, slot, context_ids(pool, CONTEXTS.first)) }
   position = verifier.position(slot: 0)
-  ENGINE::MuseVerifierGraph::LANE_MODES.keys.all? do |layout|
+  ENGINE::MuseVerifierGraph.lane_layouts(LANES).all? do |layout|
     count, width = layout
     ids = round_ids(pool, 0, 0, width)
     base = verifier.verify_lanes([lane(0, ids, position)], layout).first
@@ -187,7 +188,7 @@ end
 def idle_slot_unchanged(verifier, drafter, slots, pool)
   4.times { |slot| fill(verifier, drafter, slots, slot, context_ids(pool, CONTEXTS.first + slot * 100)) }
   before = idle_state(verifier, drafter)
-  layouts = ENGINE::MuseVerifierGraph::LANE_MODES.keys
+  layouts = ENGINE::MuseVerifierGraph.lane_layouts(LANES)
   ROUNDS.times do |round|
     layout = layouts[round % layouts.size]
     count, width = layout
@@ -222,7 +223,7 @@ def logits_within_noise(verifier, drafter, slots, pool)
       ids = round_ids(pool, slot, round, 16)
       eight = verifier.verify(ids.first(8))
       noise = [noise, logit_gap(eight, verifier.verify(ids).first(8))].max
-      ENGINE::MuseVerifierGraph::LANE_MODES.keys.each do |layout|
+      ENGINE::MuseVerifierGraph.lane_layouts(LANES).each do |layout|
         rows = ids.first(layout.last)
         solo = verifier.verify(rows)
         gap = [gap, logit_gap(solo, verifier.verify_lanes([lane(slot, rows, position)], layout).first)].max
@@ -270,7 +271,7 @@ results << check('solo round time new build vs base build at most 1% slower') do
   new <= base * 1.01
 end
 
-open_target(target_path, draft_path, slots: 4, lanes: 4) do |verifier, drafter, slots, vocab|
+open_target(target_path, draft_path, slots: 4, lanes: LANES) do |verifier, drafter, slots, vocab|
   pool = tokens_of(vocab, FILLER)
   args = [verifier, drafter, slots, pool]
   results << check('a lane alone vs same lane with other sessions (2k, 9k, 30k, 100k), 200 rounds, both layouts: 64 candidate ids and logits bit-identical') do

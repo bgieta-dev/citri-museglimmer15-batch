@@ -6,13 +6,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
-// Projection of up to 16 token rows by FP16 weights (the drafter's BF16
+// Projection of up to 16*TOKEN_TILES token rows by FP16 weights (the drafter's BF16
 // tensors, expanded at load) on FP16 matrix instructions, reading each
 // weight once. The activations are FP32: each tile's B operand is split
 // into an FP16 high part and the FP16 rounding of the rest, two products,
 // so that the result keeps about 22 bits of each activation.
 //
-// A workgroup owns one 16-row tile and all 16 token columns; its KSPLIT
+// A workgroup owns one 16-row tile and all token columns; its KSPLIT
 // waves32 take alternate 64-column chunks (one 128-byte line of each row).
 // The waves' sums add up in wave order at the end. Token columns past
 // `tokens` are computed from whatever the activation rows hold and not
@@ -20,13 +20,17 @@
 #ifndef KSPLIT
 #define KSPLIT 8
 #endif
+// Token tiles of 16 columns, sharing one read of the weights.
+#ifndef TOKEN_TILES
+#define TOKEN_TILES 1
+#endif
 layout(local_size_x=32*KSPLIT) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 #define CHUNK 64
-shared uint reduced[KSPLIT*256];
+shared uint reduced[KSPLIT*256*TOKEN_TILES];
 shared float16_t layout_probe[256];
 
 void main() {
@@ -47,41 +51,48 @@ void main() {
         expected=subgroupAll(ok);
     }
 
-    // B element e of lane l is column (token) l%16, row (input) e: lane l
-    // reads sixteen consecutive activations of token l%16.
-    uint token=lane%16, x_row=p.x+token*p.cols;
-    MAT(float,gl_MatrixUseAccumulator) acc=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    // B element e of lane l is column (token) 16t+l%16, row (input) e: lane l
+    // reads sixteen consecutive activations of that token.
+    MAT(float,gl_MatrixUseAccumulator) acc[TOKEN_TILES];
+    [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) acc[t]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     for(uint c=wave;c<chunks;c+=KSPLIT) {
         [[unroll]] for(uint ks=0;ks<CHUNK/16;ks++) {
             uint k=c*CHUNK+ks*16;
             MAT(float16_t,gl_MatrixUseA) wa;
             coopMatLoad(wa,halves,2*p.a+row0*p.cols+k,p.cols,gl_CooperativeMatrixLayoutRowMajor);
-            MAT(float16_t,gl_MatrixUseB) hi, lo;
-            [[unroll]] for(uint v=0;v<4;v++) {
-                uint at=x_row+k+4*v;
-                vec4 x=uintBitsToFloat(uvec4(w[at],w[at+1],w[at+2],w[at+3]));
-                f16vec4 h=f16vec4(x);
-                f16vec4 l=f16vec4(x-vec4(h));
-                [[unroll]] for(uint j=0;j<4;j++) { hi[4*v+j]=h[j]; lo[4*v+j]=l[j]; }
+            [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) {
+                uint x_row=p.x+(16*t+lane%16)*p.cols;
+                MAT(float16_t,gl_MatrixUseB) hi, lo;
+                [[unroll]] for(uint v=0;v<4;v++) {
+                    uint at=x_row+k+4*v;
+                    vec4 x=uintBitsToFloat(uvec4(w[at],w[at+1],w[at+2],w[at+3]));
+                    f16vec4 h=f16vec4(x);
+                    f16vec4 l=f16vec4(x-vec4(h));
+                    [[unroll]] for(uint j=0;j<4;j++) { hi[4*v+j]=h[j]; lo[4*v+j]=l[j]; }
+                }
+                acc[t]=coopMatMulAdd(wa,hi,acc[t]);
+                acc[t]=coopMatMulAdd(wa,lo,acc[t]);
             }
-            acc=coopMatMulAdd(wa,hi,acc);
-            acc=coopMatMulAdd(wa,lo,acc);
         }
     }
 
     barrier();
-    [[unroll]] for(uint i=0;i<8;i++) reduced[wave*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[i]);
+    [[unroll]] for(uint t=0;t<TOKEN_TILES;t++)
+        [[unroll]] for(uint i=0;i<8;i++) reduced[(wave*TOKEN_TILES+t)*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[t][i]);
     barrier();
     if(wave!=0) return;
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
-    [[unroll]] for(uint i=0;i<8;i++) {
-        uint r=2*i+lane/16, row=row0+r;
-        float sum=0;
-        [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=uintBitsToFloat(reduced[u*256+r*16+token]);
-        sum+=poison;
-        if(token<p.tokens && row<p.rows) {
-            if(p.residual!=0) sum+=uintBitsToFloat(w[p.residual+token*p.rows+row]);
-            w[p.outvec+token*p.rows+row]=floatBitsToUint(sum);
+    [[unroll]] for(uint t=0;t<TOKEN_TILES;t++) {
+        uint token=16*t+lane%16;
+        [[unroll]] for(uint i=0;i<8;i++) {
+            uint r=2*i+lane/16, row=row0+r;
+            float sum=0;
+            [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=uintBitsToFloat(reduced[(u*TOKEN_TILES+t)*256+r*16+lane%16]);
+            sum+=poison;
+            if(token<p.tokens && row<p.rows) {
+                if(p.residual!=0) sum+=uintBitsToFloat(w[p.residual+token*p.rows+row]);
+                w[p.outvec+token*p.rows+row]=floatBitsToUint(sum);
+            }
         }
     }
 }

@@ -171,7 +171,8 @@ class Quality
   private
 
   def new_engine(muse)
-    kwargs = {model: @opts[:model], draft: @opts[:draft], parallel: 4, gpu_sessions: 4, context_size: 262_144, vision: false}
+    sessions = [@opts[:concurrency], 4].max
+    kwargs = {model: @opts[:model], draft: @opts[:draft], parallel: sessions, gpu_sessions: sessions, context_size: [@opts[:context] + 8192, 32_768].max, vision: false}
     kwargs[:batch_decode] = true if @opts[:batch]
     muse.new(**kwargs)
   rescue ArgumentError => e
@@ -241,6 +242,6 @@ if compare
   puts Quality.report(Quality.compare(*ARGV.map { |f| JSON.parse(File.read(f)) }))
 else
   %w[engine core model draft out].each { |k| abort "missing --#{k}" unless options[k.to_sym] }
-  abort '--concurrency must be between 1 and 4' unless options[:concurrency].between?(1, 4)
+  abort '--concurrency must be between 1 and 8' unless options[:concurrency].between?(1, 8)
   Quality.new(options).run
 end
