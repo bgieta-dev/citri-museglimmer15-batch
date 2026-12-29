@@ -53,7 +53,7 @@ class MuseBatchTest < Minitest::Test
 
   class Target
     attr_accessor :fail_at
-    attr_reader :runs, :stale
+    attr_reader :runs, :stale, :layouts
 
     def initialize(slots, log)
       @slots, @log = slots, log
@@ -63,6 +63,7 @@ class MuseBatchTest < Minitest::Test
       @history = Hash.new { |h, slot| h[slot] = [0, slot || 0] }
       @runs = 0
       @stale = 0
+      @layouts = []
     end
 
     attr_accessor :drafter
@@ -87,7 +88,8 @@ class MuseBatchTest < Minitest::Test
       [texts, texts.map { |t| (0...16).zip(@table[t.last(2)]).flatten.pack('L<e'*16) }]
     end
 
-    def verify_lanes(lanes, _layout)
+    def verify_lanes(lanes, layout)
+      @layouts << layout
       run_started
       @last = lanes.to_h { |l| [l.slot, rows(l.slot, l.ids, l.parents)] }
       lanes.map { |l| @last[l.slot].last }
@@ -170,6 +172,17 @@ class MuseBatchTest < Minitest::Test
       assert_equal count.times.map { |slot| alone(slot, 40+slot, 60) }, replies
       assert_equal 0, rig.target.stale
     end
+  end
+
+  def test_eight_members_verify_as_one_eight_lane_round
+    rig = Rig.new
+    threads = nil
+    rig.gpu.synchronize do
+      threads = 8.times.map { |slot| request(rig, slot, 40+slot, 40) }
+      Timeout.timeout(30) { Thread.pass until rig.batch.instance_variable_get(:@members).size == 8 }
+    end
+    assert_equal 8.times.map { |slot| alone(slot, 40+slot, 40) }, finish(threads)
+    assert_equal [8, 4], rig.target.layouts.first
   end
 
   def test_members_near_the_context_end_get_solo_rounds

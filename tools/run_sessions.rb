@@ -55,7 +55,9 @@ class RunSessions
   end
 
   def new_engine(muse)
-    kwargs = {model: model, draft: draft, parallel: 4, gpu_sessions: 4, context_size: 262_144, vision: false}
+    sessions = [concurrency, 4].max
+    # Headroom, so that prompts of `context` tokens are not near capacity.
+    kwargs = {model: model, draft: draft, parallel: sessions, gpu_sessions: sessions, context_size: context + 4096, vision: false}
     kwargs[:batch_decode] = true if batch
     muse.new(**kwargs)
   rescue ArgumentError => e

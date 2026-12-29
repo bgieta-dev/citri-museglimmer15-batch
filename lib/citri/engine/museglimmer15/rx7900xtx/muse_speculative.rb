@@ -109,10 +109,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # A position that marks a lane without a session.
     IDLE = 0xffffffff
 
-    # lattice for up to four sessions in one run: requests are [slot, pos,
-    # anchor], and the result holds their lattice rows in that order.
+    # lattice for up to the drafter's lane_count sessions in one run: requests
+    # are [slot, pos, anchor], and the result holds their lattice rows in that order.
     def lattices(requests)
-      lanes, block = MuseDrafter::LANES, MuseDrafter::BLOCK
+      lanes, block = @graph.lane_count, MuseDrafter::BLOCK
       raise ArgumentError, 'more lanes than the drafter has' if requests.size > lanes
       positions = Array.new(lanes*block, IDLE)
       injected = Array.new(lanes*block, IDLE)

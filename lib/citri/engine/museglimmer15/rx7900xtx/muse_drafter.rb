@@ -25,13 +25,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # scores the other eight, for a verification of sixteen rows.
     PROPOSALS = 7
     REST = BLOCK-1-PROPOSALS
-    # Sessions that one forecast serves, as blocks of sixteen rows.
-    LANES = 4
-    attr_reader :gather, :inject_position, :anchor, :shift, :taps, :mask, :sources
+    attr_reader :gather, :inject_position, :anchor, :shift, :taps, :mask, :sources, :lane_count
 
     # sources: the word offsets of the five target taps (in tap order) in
-    # the arenas bound at bindings 1 to 5. lanes: also record LANE_MODE.
-    def initialize(draft, target, capacity, sources:, lanes: false)
+    # the arenas bound at bindings 1 to 5. lanes: the sessions that one
+    # forecast serves, as blocks of sixteen rows (LANE_MODE); 0 without.
+    def initialize(draft, target, capacity, sources:, lanes: 0)
       meta = draft.metadata
       expected = { 'block_count' => LAYERS, 'block_size' => BLOCK, 'attention.causal' => 0, 'conv_kernel_size' => 2,
                    'selector_rank' => RANK, 'selector_top_k' => CANDIDATES, 'attention.key_length' => 128,
@@ -48,7 +47,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @taps = meta.fetch('dflash.target_layers')
       @mask = meta.fetch('tokenizer.ggml.mask_token_id')
       @vocab = target.tensors.fetch('output.weight').dims.last
-      super(draft, 0...LAYERS, capacity, batch: lanes ? BLOCK*LANES : BLOCK)
+      @lane_count = lanes
+      super(draft, 0...LAYERS, capacity, batch: lanes.positive? ? BLOCK*lanes : BLOCK)
     end
 
     def lanes? = @batch > BLOCK
@@ -120,9 +120,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       return [op] unless strides
       shader, params, groups, rows = args
       words = params.unpack('L16')
-      (0...LANES).map do |lane|
+      (0...@lane_count).map do |lane|
         packed = words.map.with_index { |word, i| word.zero? ? 0 : word + lane*strides.fetch(i, 0) }.pack('L16')
-        [:direct, nil, [shader, packed, groups, rows, lane < LANES-1]]
+        [:direct, nil, [shader, packed, groups, rows, lane < @lane_count-1]]
       end
     end
 
@@ -136,7 +136,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def direct(kernel, params, groups, rows, strides) = direct_variant(kernel, nil, params, groups, rows, strides)
 
     # The matrix shaders below read more than sixteen tokens only on the
-    # paths of the sixteen-row block, except muse_verify_int8_64.
+    # paths of the sixteen-row block, except the wide muse_verify_int8.
     def projection_route(first, second, args)
       return super if @batch <= BLOCK
       widest, @batch = @batch, BLOCK
@@ -151,12 +151,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def schedule_projection(kernel, groups, args)
       formats = @variants.key(kernel)
       return super unless @batch > BLOCK && projection_route(*formats, args) == :verify_f16
-      LANES.times do |lane|
+      @lane_count.times do |lane|
         params = args.dup
         params[0] += lane*BLOCK*@strides.fetch(args[0])
         params[2] += lane*BLOCK*@strides.fetch(args[2])
         params[12] = BLOCK
-        @prompt_dispatches << [prompt_kernel('muse_verify_f16', [formats.first, 0]), params.pack('L16'), args[9]/16, 1, lane < LANES-1]
+        @prompt_dispatches << [prompt_kernel('muse_verify_f16', [formats.first, 0]), params.pack('L16'), args[9]/16, 1, lane < @lane_count-1]
       end
     end
 
@@ -188,11 +188,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       Compute.check(Compute.finish(ctx))
       return unless lanes?
       Compute.check(Compute.begin_extra(ctx, LANE_MODE-2))
-      anchors = LANES.times.map { |lane| [lane_input(lane)*4, @emb*4] }
-      Compute.inputs(ctx, [*anchors, [@position*4, @batch*4], [@gather*4, LANES*8], [@inject_position*4, @batch*4],
-                           [@anchor*4, LANES*4], [@shift*4, @batch*4]])
+      anchors = @lane_count.times.map { |lane| [lane_input(lane)*4, @emb*4] }
+      Compute.inputs(ctx, [*anchors, [@position*4, @batch*4], [@gather*4, @lane_count*8], [@inject_position*4, @batch*4],
+                           [@anchor*4, @lane_count*4], [@shift*4, @batch*4]])
       record_grids(ctx, @part_schedules.fetch(LANE_MODE).last)
-      Compute.output(ctx, @output*4, (lane_output(LANES-1)-@output)*4+lattice_bytes)
+      Compute.output(ctx, @output*4, (lane_output(@lane_count-1)-@output)*4+lattice_bytes)
       Compute.check(Compute.finish(ctx))
     end
 
@@ -255,7 +255,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ensure
         rows.close
       end
-      (lanes? ? LANES : 1).times do |lane|
+      (lanes? ? @lane_count : 1).times do |lane|
         arena[(lane_input(lane)+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
       end
       @part_schedules.each_value { |base, params, _| arena[base*4, params.bytesize] = params }
@@ -396,15 +396,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       gate = matrix('selector_hidden', norm(x, 'output_norm', @emb))
       offset, t, = weight('output.weight')
       cols, = t.dims
-      lanes = lanes? ? LANES : 1
+      lanes = lanes? ? @lane_count : 1
       logits = reserve(8*@vocab*lanes)
       blocks = cols/32
       wide = lanes? && strips?(t)
       if wide
-        gather = reserve(32*blocks*10)
-        direct('muse_gather_q8', [@quantized.fetch(y), gather, blocks], 32, 1, nil)
-        direct_variant('muse_verify_int8_head', [projection_format(t), 0],
-                       [0, gather, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 32],
+        tokens = lanes*8
+        gather = reserve(tokens*blocks*10)
+        direct('muse_gather_q8', [@quantized.fetch(y), gather, blocks], tokens, 1, nil)
+        kernel = tokens <= 32 ? 'muse_verify_int8_head' : tokens <= 64 ? 'muse_verify_int8_64' : 'muse_verify_int8_128'
+        direct_variant(kernel, [projection_format(t), 0],
+                       [0, gather, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, tokens],
                        @vocab/16, 1, nil)
       end
       tables = %w[selector_predecessor selector_successor].map { |name| @model.tensors.fetch(name + '.weight') }

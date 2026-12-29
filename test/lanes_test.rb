@@ -49,7 +49,7 @@ class LaneScheduleTest < Minitest::Test
       if paths&.all? { |path| path && File.file?(path) }
         target, draft = paths.map { |path| ENGINE::GGUF.new(path) }
         taps = draft.metadata.fetch('dflash.target_layers')
-        [false, true].map do |lanes|
+        [0, 4, 8].map do |lanes|
           ENGINE::MuseVerifierGraph.body(target, 262_144, taps: taps, batch: ENGINE::MuseGlimmer::RING_SLACK, lanes: lanes)
         end
       end
@@ -58,38 +58,42 @@ class LaneScheduleTest < Minitest::Test
 
   def setup
     skip 'no test models' unless self.class.graphs
-    @solo, @lanes = self.class.graphs
+    @solo, @four, @eight = self.class.graphs
   end
 
   def kernels(graph) = graph.instance_variable_get(:@prompt_kernels).invert
   def schedules(graph) = graph.instance_variable_get(:@verify)
   def dispatches(graph, key) = schedules(graph).fetch(key).last
 
-  def attention(graph)
+  def attention(graph, layout)
     names = kernels(graph)
-    dispatches(graph, [4, 4]).select { |id,| names[id]&.first&.start_with?('muse_prompt_attention') }
+    dispatches(graph, layout).select { |id,| names[id]&.first&.start_with?('muse_prompt_attention') }
   end
 
   def test_each_layer_runs_its_lanes_side_by_side
-    @lanes.each do |graph|
-      runs = attention(graph).each_slice(4).to_a
+    (@four.product([[4, 4]]) + @eight.product([[4, 4], [8, 4]])).each do |graph, layout|
+      count, width = layout
+      runs = attention(graph, layout).each_slice(count).to_a
       assert_equal graph.instance_variable_get(:@session_layers).size, runs.size
       runs.each do |run|
         params = run.map { |_, data,| data.unpack('L16') }
         q, partial, pos, first, rope, seen = [0, 3, 4, 11, 14, 15].map { |i| params.map { |p| p[i] } }
-        [pos, first, rope, seen].each { |words| assert_equal [4, 4, 4], words.each_cons(2).map { |a, b| b-a } }
+        [pos, first, rope, seen].each { |words| assert_equal [width]*(count-1), words.each_cons(2).map { |a, b| b-a } }
         assert_equal 1, q.each_cons(2).map { |a, b| b-a }.uniq.size
         stride = params[0].values_at(5, 7).reduce(:*) * 130
-        assert_equal [4*stride]*3, partial.each_cons(2).map { |a, b| b-a }
-        assert_equal [4]*4, params.map { |p| p[12] }
+        assert_equal [width*stride]*(count-1), partial.each_cons(2).map { |a, b| b-a }
+        assert_equal [width]*count, params.map { |p| p[12] }
       end
     end
   end
 
   def test_only_lane_schedules_know_the_rows_of_a_lane
-    @lanes.each do |graph|
+    @four.each { |graph| refute schedules(graph).key?([8, 4]) }
+    (@four + @eight).each do |graph|
       names = kernels(graph)
-      [[[4, 4], 4], [[2, 8], 8], [16, 0]].each do |key, rows|
+      keys = [[[4, 4], 4], [[2, 8], 8], [[8, 4], 4], [16, 0]]
+      keys.delete_at(2) if @four.include?(graph)
+      keys.each do |key, rows|
         ops = dispatches(graph, key).filter_map do |id,|
           name, formats = names[id]
           formats if name == 'decode_muse_prompt'
@@ -102,7 +106,7 @@ class LaneScheduleTest < Minitest::Test
   end
 
   def test_the_last_merge_has_a_barrier
-    @lanes.each do |graph|
+    (@four + @eight).each do |graph|
       names = kernels(graph)
       merges = dispatches(graph, [4, 4]).select { |id,| names[id]&.last&.first == 14 }
       merges.each_slice(4) { |run| assert_equal [true, true, true, nil], run.map { |op| op[4] } }
@@ -114,7 +118,7 @@ class LaneScheduleTest < Minitest::Test
       names = kernels(graph)
       list.map { |id, _, groups, n, independent| [names[id]&.first, groups, n, independent] }
     end
-    @solo.zip(@lanes) do |solo, lanes|
+    (@solo.zip(@four) + @solo.zip(@eight)).each do |solo, lanes|
       schedules(solo).each_key { |width| assert_equal shape.(solo, dispatches(solo, width)), shape.(lanes, dispatches(lanes, width)), "width #{width}" }
       prefill = ->(graph) { shape.(graph, graph.instance_variable_get(:@prompt_dispatches)) }
       assert_equal prefill.(solo), prefill.(lanes)
@@ -181,6 +185,7 @@ class DraftSlotTest < Minitest::Test
     def lane_input(lane) = 600+lane
     def lane_output(lane) = 500+lane
     def lattice_bytes = 4
+    def lane_count = 4
     def state_ranges = []
     def session_shift(slot) = slot ? 100+slot : 0
   end

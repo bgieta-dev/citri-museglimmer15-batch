@@ -38,7 +38,7 @@ vocab = ENGINE::Vocab.open(target_path)
 lifetime = ENGINE::Compute::Lifetime.new
 identical = false
 begin
-  build = ENGINE::MusePromptCache.build(model, draft, CAPACITY, lanes: true)
+  build = ENGINE::MusePromptCache.build(model, draft, CAPACITY, lanes: 4)
   graphs = build.body + [build.head]
   slots = ENGINE::SessionSlots.new(graphs + [build.drafter], SLOTS, aliases: true)
   ENGINE::MuseVerifier.open(model, CAPACITY, taps: draft.metadata.fetch('dflash.target_layers'),

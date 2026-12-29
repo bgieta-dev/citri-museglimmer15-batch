@@ -37,7 +37,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def self.build(model, draft_model, capacity, share: false, lanes: false)
+    def self.build(model, draft_model, capacity, share: false, lanes: 0)
       taps = draft_model ? draft_model.metadata.fetch('dflash.target_layers') : []
       body = MuseVerifierGraph.body(model, capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, split_temporaries: share, lanes: lanes)
       drafter = MuseDrafter.new(draft_model, model, capacity, sources: body.filter_map(&:tap), lanes: lanes) if draft_model
@@ -172,7 +172,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @lifetime = Compute::Lifetime.new
       build, @build = @build, nil
       unless build && build.capacity == @capacity && build.share == @share_drafter
-        build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter, lanes: @batched)
+        # An 8-lane drafter forecast costs four sessions throughput.
+        lanes = @batched ? (@resident_sessions <= 4 ? 4 : 8) : 0
+        build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter, lanes: lanes)
       end
       graphs = build.body + [build.head]
       # With images encoded on the GPU, the drafter stays in a region of its

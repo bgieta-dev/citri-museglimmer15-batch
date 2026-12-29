@@ -38,11 +38,11 @@ end
 
 def tokens_of(vocab, path) = ENGINE::Vocab.tokens(vocab, File.binread(path).force_encoding('UTF-8'))
 
-def open_target(target_path, draft_path, slots: nil, lanes: false)
+def open_target(target_path, draft_path, slots: nil, lanes: 0)
   model = ENGINE::GGUF.new(target_path)
   draft = ENGINE::GGUF.new(draft_path)
   vocab = ENGINE::Vocab.open(target_path)
-  build = ENGINE::MusePromptCache.build(model, draft, CAPACITY, **(lanes ? {lanes: true} : {}))
+  build = ENGINE::MusePromptCache.build(model, draft, CAPACITY, lanes: lanes)
   graphs = build.body + [build.head]
   session_slots = ENGINE::SessionSlots.new(graphs + [build.drafter], slots, aliases: true) if slots
   lifetime = ENGINE::Compute::Lifetime.new
@@ -166,7 +166,8 @@ def positions_and_slots(verifier, drafter, slots, pool)
     count, width = layout
     ids = round_ids(pool, 0, 0, width)
     base = verifier.verify_lanes([lane(0, ids, position)], layout).first
-    (0...count).to_a.product((0...4).to_a).all? do |at, slot|
+    # Four sessions fill at most the first four lanes.
+    (0...[count, 4].min).to_a.product((0...4).to_a).all? do |at, slot|
       lanes = ([0, 1, 2, 3] - [slot]).first(at).map { |other| lane(other, round_ids(pool, other, 1, width), position) }
       lanes << lane(slot, ids, position)
       verifier.verify_lanes(lanes, layout)[at] == base
@@ -269,7 +270,7 @@ results << check('solo round time new build vs base build at most 1% slower') do
   new <= base * 1.01
 end
 
-open_target(target_path, draft_path, slots: 4, lanes: true) do |verifier, drafter, slots, vocab|
+open_target(target_path, draft_path, slots: 4, lanes: 4) do |verifier, drafter, slots, vocab|
   pool = tokens_of(vocab, FILLER)
   args = [verifier, drafter, slots, pool]
   results << check('a lane alone vs same lane with other sessions (2k, 9k, 30k, 100k), 200 rounds, both layouts: 64 candidate ids and logits bit-identical') do

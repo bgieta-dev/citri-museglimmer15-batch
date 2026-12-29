@@ -11,9 +11,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # positions past the window for that.
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
-    # Sixteen rows as lanes of sessions: [lanes, rows of each] => mode.
-    LANE_MODES = {[4, 4]=>6, [2, 8]=>7}.freeze
-    LANE_MOVE_MODES = {[4, 4]=>8, [2, 8]=>9}.freeze
+    # Rows as lanes of sessions: [lanes, rows of each] => mode.
+    LANE_MODES = {[4, 4]=>6, [2, 8]=>7, [8, 4]=>10}.freeze
+    LANE_MOVE_MODES = {[4, 4]=>8, [2, 8]=>9, [8, 4]=>11}.freeze
     # Moves the accepted rows of a verification that branched (muse_move_rows).
     MOVE_MODE = 5
     attr_reader :tap
@@ -24,13 +24,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # with one scale per super-block); other formats take the generic tiles.
     def wide? = !@tiled
 
-    def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false, lanes: false)
+    # The layouts of at most lanes lanes; none without lanes (0).
+    def self.lane_layouts(lanes) = LANE_MODES.keys.select { |count, _| count <= lanes }
+
+    def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false, lanes: 0)
       body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries, lanes: lanes) +
         [head(model, capacity, candidates: candidates, lanes: lanes)]
     end
 
     # The layer groups.
-    def self.body(model, capacity, taps:, batch:, split_temporaries: false, lanes: false)
+    def self.body(model, capacity, taps:, batch:, split_temporaries: false, lanes: 0)
       count = model.metadata.fetch('muse-glimmer.block_count')
       (0...count).step(LAYERS_PER_GROUP).map do |first|
         new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps,
@@ -40,12 +43,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The output head: the likeliest candidates after the penalties, of which
     # each request takes its top-k.
-    def self.head(model, capacity, candidates: Sampling::CANDIDATES, lanes: false)
-      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates, lanes: lanes)
+    def self.head(model, capacity, candidates: Sampling::CANDIDATES, lanes: 0)
+      batch = lane_layouts(lanes).map { |count, width| count*width }.max || 16
+      new(model, [], capacity, batch: batch, logits: true, greedy: false, candidates: candidates, lanes: lanes)
     end
 
-    def initialize(model, layers, capacity, taps: [], lanes: false, **kwargs)
-      raise ArgumentError, 'lanes need fixed ops: unset CITRI_MUSE_FIXED_OPS' if lanes && ENV['CITRI_MUSE_FIXED_OPS'] == '0'
+    def initialize(model, layers, capacity, taps: [], lanes: 0, **kwargs)
+      raise ArgumentError, 'lanes need fixed ops: unset CITRI_MUSE_FIXED_OPS' if lanes.positive? && ENV['CITRI_MUSE_FIXED_OPS'] == '0'
       @tap_layers = taps
       @lanes = lanes
       super(model, layers, capacity, **kwargs)
@@ -84,7 +88,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # splits leave each workgroup too small a part.
     SHORT_RING_SPLITS = 12
     def prompt_tiles(args)
-      return super if @batch > 16 || args[10].zero?
+      return super if short_rows > 16 || args[10].zero?
       [super, SHORT_RING_SPLITS].min
     end
 
@@ -114,7 +118,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # what the slots do.
     def rope_position = @rope ||= alloc(1)
     def seen_rows = @seen ||= alloc(1)
-    def branch_words = @batch <= 16 ? [rope_position, seen_rows] : []
+    def branch_words = @batch <= (@lanes > 4 ? 32 : 16) ? [rope_position, seen_rows] : []
     def moves = @moves ||= alloc(4)
     def shift_rows = @shift ||= alloc(1)
     def lane_rows = @lane_rows || 0
@@ -136,16 +140,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def record_moves(ctx)
-      record_move_mode(ctx, MOVE_MODE, [], 1, [])
-      return unless @lanes
-      LANE_MOVE_MODES.each do |(lanes, width), mode|
-        record_move_mode(ctx, mode, [width, @shift], lanes, [[@shift*4, 16*4]])
+      record_move_mode(ctx, MOVE_MODE, [], 1, 16, [])
+      self.class.lane_layouts(@lanes).each do |layout|
+        lanes, width = layout
+        record_move_mode(ctx, LANE_MOVE_MODES.fetch(layout), [width, @shift], lanes, width, [[@shift*4, lanes*width*4]])
       end
     end
 
-    def record_move_mode(ctx, mode, lane_params, lanes, lane_inputs)
+    def record_move_mode(ctx, mode, lane_params, lanes, width, lane_inputs)
       Compute.check(Compute.begin_extra(ctx, mode-2))
-      Compute.inputs(ctx, [[@moves*4, 4*16*4], *lane_inputs])
+      Compute.inputs(ctx, [[@moves*4, lanes*4*width*4], *lane_inputs])
       rows = @row_caches + (@tap ? [[@tap, meta('embedding_length'), 0, 0]] : [])
       rows.each_with_index do |(at, size, ring, kind), i|
         params = [@moves, at, size, ring, kind, *lane_params].pack('L*').ljust(64, "\0")
@@ -176,8 +180,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         super
         @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
       end
-      (@lanes ? LANE_MODES.keys : []).each do |layout|
-        @batch, @lane_rows = 16, layout.last
+      self.class.lane_layouts(@lanes).each do |layout|
+        @batch, @lane_rows = layout.first*layout.last, layout.last
         super
         @verify[layout] = [@prompt_base, @prompt_params, @prompt_dispatches]
       end
@@ -225,7 +229,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def record_extra_schedules(ctx, previous, readback)
       super
       @verify.each do |key, (_, _, dispatches)|
-        width, mode = key.is_a?(Array) ? [16, LANE_MODES.fetch(key)] : [key, WIDTH_MODES.fetch(key)]
+        width, mode = key.is_a?(Array) ? [key.first*key.last, LANE_MODES.fetch(key)] : [key, WIDTH_MODES.fetch(key)]
         Compute.check(Compute.begin_extra(ctx, mode-2))
         record_prompt_rows(ctx, previous, width, dispatches)
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
