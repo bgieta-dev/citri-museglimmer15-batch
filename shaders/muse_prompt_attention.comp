@@ -212,11 +212,7 @@ void main() {
     // four tokens each; batches of up to eight tokens (verification
     // windows) pack two query heads of eight tokens each; so that no column
     // repeats a token; the workgroup covers as many heads as the span.
-#ifdef FULL_CACHE
-    const uint span=p.batch<=4 ? 4u : 8u, pair=16u/span;
-#else
     uint span=p.batch<=4 ? 4u : p.batch<=8 ? 8u : 16u, pair=16u/span;
-#endif
 #else
     const uint span=16u, pair=1u;
 #endif
